@@ -142,7 +142,7 @@ export function Hero() {
             style={step(0)}
           >
             <span className="w-2 h-2 rounded-full bg-coddy-blue animate-pulse shrink-0" />
-            <p             className="text-[11px] sm:text-sm font-medium text-slate-800 dark:text-white">
+            <p className="text-[11px] sm:text-sm font-medium text-slate-800 dark:text-white">
               {t('hero.tagline.prefix')}{' '}
               <Typewriter
                 words={[

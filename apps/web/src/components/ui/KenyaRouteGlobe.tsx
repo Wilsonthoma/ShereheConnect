@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type * as LeafletNamespace from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { KENYA_RINGS } from '@/data/kenyaBorder';
@@ -80,6 +80,8 @@ const TOWN_HIGHLIGHTS: Record<string, TownHighlight> = {
 
 const ARRIVAL_POP_DELAY_MS = 450;
 const ARRIVAL_POP_DURATION_MS = 3800;
+const LEFT_RESERVE_DESKTOP = 0.42;
+const LEFT_RESERVE_TABLET = 0.18;
 
 function legDurationMs(lengthDeg: number): number {
   const safeLen = Number.isFinite(lengthDeg) && lengthDeg > 0 ? lengthDeg : 0;
@@ -179,9 +181,6 @@ function resampleByArcLength(
   return out.length >= 2 ? out : [validCoords[0], validCoords[validCoords.length - 1]];
 }
 
-const LEFT_RESERVE_DESKTOP = 0.42;
-const LEFT_RESERVE_TABLET = 0.18;
-
 function bearingDeg(from: [number, number], to: [number, number]): number {
   if (!isValidLatLngTuple(from) || !isValidLatLngTuple(to)) return 0;
   const lat1 = (from[0] * Math.PI) / 180;
@@ -271,6 +270,7 @@ export function KenyaRouteGlobe({
   className = '',
   theme,
 }: KenyaRouteGlobeProps) {
+  const uid = useId().replace(/:/g, '');
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<LeafletNamespace.Map | null>(null);
   const slabLayerRef = useRef<LeafletNamespace.Polygon | null>(null);
@@ -280,10 +280,12 @@ export function KenyaRouteGlobe({
   const carRotatorRef = useRef<HTMLElement | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
 
+  const isDarkRef = useRef<boolean>(detectDarkTheme(theme));
   const isPausedRef = useRef<boolean>(false);
   const bubbleHoveredRef = useRef<boolean>(false);
   const hoveredVisitedTownRef = useRef<boolean>(false);
   const visitedTownsRef = useRef<Set<string>>(new Set());
+  const hideTimerRef = useRef<number | null>(null);
 
   const [isDark, setIsDark] = useState<boolean>(() => detectDarkTheme(theme));
   const [legs, setLegs] = useState<Leg[]>([]);
@@ -298,6 +300,8 @@ export function KenyaRouteGlobe({
   const [popPos, setPopPos] = useState<{ x: number; y: number; w: number } | null>(
     null,
   );
+
+  isDarkRef.current = isDark;
 
   useEffect(() => {
     const updateTheme = () => {
@@ -368,34 +372,65 @@ export function KenyaRouteGlobe({
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
     setPopPos({ x, y, w: w.width });
   }, []);
+
   const updatePopPosRef = useRef(updatePopPos);
   updatePopPosRef.current = updatePopPos;
 
+  const clearHideTimer = useCallback(() => {
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+  }, []);
+
   const dismissBubble = useCallback(() => {
+    clearHideTimer();
     bubbleHoveredRef.current = false;
     hoveredVisitedTownRef.current = false;
     setArrivedTownId(null);
     setArrivedTownName(null);
     setActiveHighlight(null);
     setPopPos(null);
-  }, []);
+  }, [clearHideTimer]);
 
-  const openTownBubble = useCallback((townId: string) => {
-    const city = KENYAN_CITIES.find((c) => c.id === townId);
-    const name = city?.name ?? townId;
-    const highlight = TOWN_HIGHLIGHTS[townId] ?? {
-      line: `Wasee ${name} kumebamba—wacha tucheki vibe ya hapa!`,
-      activity: `${name} Spot & Groove`,
-      imageUrl:
-        'https://images.unsplash.com/photo-1669127300649-940337f1487e?w=500&auto=format&fit=crop&q=60&ixlib=rb-4.1.0&ixid=NHwxMjA3fDA%3D',
-    };
+  const scheduleBubbleHide = useCallback(() => {
+    clearHideTimer();
+    hideTimerRef.current = window.setTimeout(() => {
+      if (bubbleHoveredRef.current || hoveredVisitedTownRef.current) {
+        scheduleBubbleHide();
+        return;
+      }
+      dismissBubble();
+    }, ARRIVAL_POP_DURATION_MS);
+  }, [clearHideTimer, dismissBubble]);
 
-    setArrivedTownId(townId);
-    setArrivedTownName(name);
-    setActiveHighlight(highlight);
-    setImgBroken(false);
-    setAlertPulseKey((k) => k + 1);
-  }, []);
+  const openTownBubble = useCallback(
+    (townId: string, autoHide = true) => {
+      const city = KENYAN_CITIES.find((c) => c.id === townId);
+      const name = city?.name ?? townId;
+      const highlight = TOWN_HIGHLIGHTS[townId] ?? {
+        line: `Wasee ${name} kumebamba—wacha tucheki vibe ya hapa!`,
+        activity: `${name} Spot & Groove`,
+        imageUrl:
+          'https://images.unsplash.com/photo-1669127300649-940337f1487e?w=500&auto=format&fit=crop&q=60&ixlib=rb-4.1.0&ixid=NHwxMjA3fDA%3D',
+      };
+
+      setArrivedTownId(townId);
+      setArrivedTownName(name);
+      setActiveHighlight(highlight);
+      setImgBroken(false);
+      setAlertPulseKey((k) => k + 1);
+
+      if (autoHide) {
+        scheduleBubbleHide();
+      } else {
+        clearHideTimer();
+      }
+    },
+    [clearHideTimer, scheduleBubbleHide],
+  );
+
+  useEffect(() => () => clearHideTimer(), [clearHideTimer]);
 
   const setScreenPaused = useCallback((paused: boolean) => {
     isPausedRef.current = paused;
@@ -417,7 +452,7 @@ export function KenyaRouteGlobe({
       const cityId = pin.dataset.city;
       if (!cityId || !visitedTownsRef.current.has(cityId)) return;
       hoveredVisitedTownRef.current = true;
-      openTownBubble(cityId);
+      openTownBubble(cityId, true);
     };
 
     const handleMouseOut = (e: MouseEvent) => {
@@ -480,7 +515,7 @@ export function KenyaRouteGlobe({
         });
       };
 
-      const initialDark = detectDarkTheme(theme);
+      const initialDark = isDarkRef.current;
       const safeRings = sanitizeRings(KENYA_RINGS);
 
       slabLayerRef.current = L.polygon(safeRings, {
@@ -509,7 +544,14 @@ export function KenyaRouteGlobe({
             <div class="kc-pin" data-city="${city.id}">
               <span class="kc-beam" aria-hidden="true"></span>
               <span class="kc-label">
-                <svg class="kc-loc-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <svg
+                  class="kc-loc-icon"
+                  viewBox="0 0 24 24"
+                  width="12"
+                  height="12"
+                  style="width:12px;height:12px;min-width:12px;flex-shrink:0;display:inline-block;"
+                  aria-hidden="true"
+                >
                   <path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z"/>
                 </svg>
                 <span>${city.name}</span>
@@ -536,6 +578,12 @@ export function KenyaRouteGlobe({
         lineJoin: 'round',
       }).addTo(instance);
 
+      const paintId = `kcPaint-${uid}`;
+      const roofId = `kcRoof-${uid}`;
+      const glassId = `kcGlass-${uid}`;
+      const beamId = `kcBeam-${uid}`;
+      const softId = `kcSoft-${uid}`;
+
       const carIcon = L.divIcon({
         className: 'kenya-car-pin',
         html: `
@@ -543,34 +591,34 @@ export function KenyaRouteGlobe({
             <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;">
               <svg viewBox="0 0 44 84" width="30" height="56" style="overflow:visible;display:block" aria-hidden="true">
                 <defs>
-                  <linearGradient id="kcPaint" x1="0" y1="0" x2="1" y2="0">
+                  <linearGradient id="${paintId}" x1="0" y1="0" x2="1" y2="0">
                     <stop offset="0" stop-color="#0369a1"/>
                     <stop offset="0.28" stop-color="#7dd3fc"/>
                     <stop offset="0.55" stop-color="#38bdf8"/>
                     <stop offset="1" stop-color="#075985"/>
                   </linearGradient>
-                  <linearGradient id="kcRoof" x1="0" y1="0" x2="1" y2="1">
+                  <linearGradient id="${roofId}" x1="0" y1="0" x2="1" y2="1">
                     <stop offset="0" stop-color="#e0f2fe"/>
                     <stop offset="1" stop-color="#38bdf8"/>
                   </linearGradient>
-                  <linearGradient id="kcGlass" x1="0" y1="0" x2="0" y2="1">
+                  <linearGradient id="${glassId}" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="0" stop-color="#0c4a6e"/>
                     <stop offset="1" stop-color="#020617"/>
                   </linearGradient>
-                  <linearGradient id="kcBeam" x1="0" y1="1" x2="0" y2="0">
+                  <linearGradient id="${beamId}" x1="0" y1="1" x2="0" y2="0">
                     <stop offset="0" stop-color="#fef9c3" stop-opacity="0.8"/>
                     <stop offset="1" stop-color="#fef9c3" stop-opacity="0"/>
                   </linearGradient>
-                  <filter id="kcSoft" x="-50%" y="-50%" width="200%" height="200%">
+                  <filter id="${softId}" x="-50%" y="-50%" width="200%" height="200%">
                     <feGaussianBlur stdDeviation="3"/>
                   </filter>
                 </defs>
 
-                <ellipse cx="22" cy="50" rx="20" ry="37" fill="rgba(0,0,0,0.5)" filter="url(#kcSoft)"/>
+                <ellipse cx="22" cy="50" rx="20" ry="37" fill="rgba(0,0,0,0.5)" filter="url(#${softId})"/>
 
                 <g class="kc-beams">
-                  <polygon points="10,8 2,-28 22,-28" fill="url(#kcBeam)"/>
-                  <polygon points="34,8 22,-28 42,-28" fill="url(#kcBeam)"/>
+                  <polygon points="10,8 2,-28 22,-28" fill="url(#${beamId})"/>
+                  <polygon points="34,8 22,-28 42,-28" fill="url(#${beamId})"/>
                 </g>
 
                 <rect x="1.5" y="14" width="7" height="15" rx="2.5" fill="#05080f"/>
@@ -583,14 +631,14 @@ export function KenyaRouteGlobe({
                 <rect x="2.5" y="26" width="5" height="4.5" rx="1.6" fill="#0284c7"/>
                 <rect x="36.5" y="26" width="5" height="4.5" rx="1.6" fill="#0284c7"/>
 
-                <path d="M22 3 C31 3 36 7 37 15 L38 40 L37 66 C37 74 31 79 22 79 C13 79 7 74 7 66 L6 40 L7 15 C8 7 13 3 22 3Z" fill="url(#kcPaint)" stroke="rgba(255,255,255,0.75)" stroke-width="1"/>
+                <path d="M22 3 C31 3 36 7 37 15 L38 40 L37 66 C37 74 31 79 22 79 C13 79 7 74 7 66 L6 40 L7 15 C8 7 13 3 22 3Z" fill="url(#${paintId})" stroke="rgba(255,255,255,0.75)" stroke-width="1"/>
 
                 <path d="M13 10 C17 6.5 27 6.5 31 10 L30 24 L14 24Z" fill="rgba(255,255,255,0.28)"/>
                 <line x1="22" y1="6" x2="22" y2="24" stroke="rgba(255,255,255,0.35)" stroke-width="0.7"/>
 
-                <path d="M11.5 26 L32.5 26 L30.5 37 L13.5 37Z" fill="url(#kcGlass)"/>
-                <rect x="13" y="36.5" width="18" height="21" rx="4.5" fill="url(#kcRoof)"/>
-                <path d="M13.5 57 L30.5 57 L33 66 L11 66Z" fill="url(#kcGlass)"/>
+                <path d="M11.5 26 L32.5 26 L30.5 37 L13.5 37Z" fill="url(#${glassId})"/>
+                <rect x="13" y="36.5" width="18" height="21" rx="4.5" fill="url(#${roofId})"/>
+                <path d="M13.5 57 L30.5 57 L33 66 L11 66Z" fill="url(#${glassId})"/>
                 <rect x="8.6" y="30" width="3" height="30" rx="1.5" fill="rgba(2,6,23,0.55)"/>
                 <rect x="32.4" y="30" width="3" height="30" rx="1.5" fill="rgba(2,6,23,0.55)"/>
 
@@ -639,7 +687,7 @@ export function KenyaRouteGlobe({
       carMarkerRef.current = null;
       carRotatorRef.current = null;
     };
-  }, [dismissBubble, openTownBubble, theme]);
+  }, [dismissBubble, openTownBubble, uid]);
 
   useEffect(() => {
     if (!arrivedTownId) return;
@@ -653,7 +701,13 @@ export function KenyaRouteGlobe({
     const cache = new Map<string, Array<[number, number]>>();
 
     const load = async () => {
-      const built: Leg[] = [];
+      const tasks: Array<{
+        index: number;
+        fromId: string;
+        toId: string;
+        promise: Promise<Array<[number, number]>>;
+      }> = [];
+
       for (let i = 0; i < TOUR.length - 1; i++) {
         const a = byId.get(TOUR[i]);
         const b = byId.get(TOUR[i + 1]);
@@ -661,26 +715,44 @@ export function KenyaRouteGlobe({
         // Final leg (F -> A) goes directly from Marsabit back to Mombasa
         const isReturnDirect = i === TOUR.length - 2;
         const key = `${a.id}>${b.id}:${isReturnDirect ? 'direct' : 'road'}`;
-        let coords = cache.get(key);
-        if (!coords) {
-          coords = await fetchRoadPoints(
-            a,
-            b,
-            controller.signal,
-            isReturnDirect,
-          );
-          if (controller.signal.aborted) return;
-          cache.set(key, coords);
-        }
-        const safeCoords = coords.filter(isValidLatLngTuple);
+        const cached = cache.get(key);
+        const promise = cached
+          ? Promise.resolve(cached)
+          : fetchRoadPoints(a, b, controller.signal, isReturnDirect).then(
+              (coords) => {
+                cache.set(key, coords);
+                return coords;
+              },
+            );
+        tasks.push({ index: i, fromId: a.id, toId: b.id, promise });
+      }
+
+      const results = await Promise.all(
+        tasks.map(async (t) => ({
+          ...t,
+          coords: await t.promise,
+        })),
+      );
+
+      if (controller.signal.aborted) return;
+
+      const built: Leg[] = [];
+      for (const item of results) {
+        const safeCoords = item.coords.filter(isValidLatLngTuple);
         if (safeCoords.length < 2) continue;
         const durationMs = legDurationMs(pathLengthDeg(safeCoords));
-        built.push({ from: a.id, to: b.id, coords: safeCoords, durationMs });
+        built.push({
+          from: item.fromId,
+          to: item.toId,
+          coords: safeCoords,
+          durationMs,
+        });
       }
+
       if (!controller.signal.aborted) setLegs(built);
     };
-    load();
 
+    load();
     return () => controller.abort();
   }, []);
 
@@ -688,7 +760,17 @@ export function KenyaRouteGlobe({
     if (legs.length === 0) return;
 
     const container = mapContainerRef.current;
-    visitedTownsRef.current = new Set([legs[0].from]);
+
+    const resetVisitedPins = (initialTownId: string) => {
+      visitedTownsRef.current = new Set([initialTownId]);
+      container?.querySelectorAll<HTMLElement>('.kc-pin').forEach((el) => {
+        const isInitial = el.dataset.city === initialTownId;
+        el.classList.toggle('is-revealed', isInitial);
+        el.classList.toggle('is-visited', isInitial);
+      });
+    };
+
+    resetVisitedPins(legs[0].from);
 
     const stitchedCoords: Array<[number, number]> = [];
     const legStartIndices: number[] = [];
@@ -716,20 +798,6 @@ export function KenyaRouteGlobe({
     };
 
     let popDelayTimeout: number | null = null;
-    let popHideTimeout: number | null = null;
-
-    const scheduleAutoHide = () => {
-      if (popHideTimeout !== null) {
-        window.clearTimeout(popHideTimeout);
-      }
-      popHideTimeout = window.setTimeout(() => {
-        if (bubbleHoveredRef.current || hoveredVisitedTownRef.current) {
-          scheduleAutoHide();
-          return;
-        }
-        dismissBubble();
-      }, ARRIVAL_POP_DURATION_MS);
-    };
 
     const showArrivalThought = (townId: string) => {
       markTownCovered(townId);
@@ -740,8 +808,7 @@ export function KenyaRouteGlobe({
       }
 
       popDelayTimeout = window.setTimeout(() => {
-        openTownBubble(townId);
-        scheduleAutoHide();
+        openTownBubble(townId, true);
       }, ARRIVAL_POP_DELAY_MS);
     };
 
@@ -793,7 +860,6 @@ export function KenyaRouteGlobe({
       carMarkerRef.current?.setLatLng(first.coords[0]);
       traveledLineRef.current?.setLatLngs([first.coords[0]]);
     }
-    markTownCovered(first.from);
     applyHeading(heading);
     setCarState(true, false);
 
@@ -853,6 +919,7 @@ export function KenyaRouteGlobe({
         legIndex = (legIndex + 1) % legs.length;
         if (legIndex === 0 && isValidLatLngTuple(legs[0].coords[0])) {
           traveledLineRef.current?.setLatLngs([legs[0].coords[0]]);
+          resetVisitedPins(legs[0].from);
         }
         moveStart = now;
       }
@@ -864,10 +931,9 @@ export function KenyaRouteGlobe({
     return () => {
       cancelAnimationFrame(rafId);
       if (popDelayTimeout !== null) window.clearTimeout(popDelayTimeout);
-      if (popHideTimeout !== null) window.clearTimeout(popHideTimeout);
       setActivePin(null);
     };
-  }, [legs, dismissBubble, openTownBubble]);
+  }, [legs, openTownBubble]);
 
   const showThoughtPop = Boolean(arrivedTownName && activeHighlight && popPos);
 
@@ -915,99 +981,66 @@ export function KenyaRouteGlobe({
       />
 
       {isPaused && (
-        <div
-          className={`pointer-events-none absolute top-4 right-4 z-[460] rounded-full px-3 py-1 text-[11px] font-semibold shadow-lg border ${
-            isDark
-              ? 'bg-slate-950/90 border-sky-400/50 text-sky-300'
-              : 'bg-white/95 border-sky-600/35 text-sky-800'
-          }`}
-        >
-          Paused — release screen to continue
+        <div className="pointer-events-none absolute top-4 right-4 z-30 inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium bg-slate-900/75 text-white backdrop-blur-md border border-white/15">
+          <span className="h-2 w-2 rounded-full bg-amber-400" />
+          <span>Paused</span>
         </div>
       )}
 
-      {showThoughtPop && activeHighlight && (
+      {showThoughtPop && activeHighlight && popPos && (
         <div
-          key={`thought-${alertPulseKey}`}
-          className="kc-thought-pop pointer-events-auto absolute z-[450]"
+          key={`${arrivedTownId}-${alertPulseKey}`}
+          onPointerEnter={() => {
+            bubbleHoveredRef.current = true;
+            clearHideTimer();
+          }}
+          onPointerLeave={() => {
+            bubbleHoveredRef.current = false;
+            scheduleBubbleHide();
+            if (!hoveredVisitedTownRef.current) {
+              dismissBubble();
+            }
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
           style={{
+            position: 'absolute',
             left: `${bubbleX}px`,
             top: `${bubbleY}px`,
             width: `${BUBBLE_W}px`,
             transform: 'translate(-50%, -100%)',
           }}
-          onMouseEnter={() => {
-            bubbleHoveredRef.current = true;
-          }}
-          onMouseLeave={() => {
-            bubbleHoveredRef.current = false;
-            if (!hoveredVisitedTownRef.current) {
-              dismissBubble();
-            }
-          }}
+          className="pointer-events-auto z-30 rounded-2xl p-2.5 shadow-2xl backdrop-blur-xl transition-opacity duration-200 bg-white/95 dark:bg-slate-900/92 text-slate-900 dark:text-white ring-1 ring-slate-900/10 dark:ring-white/15"
         >
-          <div
-            className={`kc-bubble-shell relative backdrop-blur-xl p-3 ${
-              isDark
-                ? 'bg-slate-950/95 border border-sky-400/55 shadow-[0_18px_42px_rgba(0,0,0,0.75)]'
-                : 'bg-white/95 border border-sky-600/35 shadow-[0_18px_42px_rgba(15,23,42,0.18)]'
-            }`}
-          >
-            <div
-              className={`relative h-24 w-full overflow-hidden rounded-2xl border ${
-                isDark
-                  ? 'border-sky-400/25 bg-gradient-to-br from-sky-900 via-slate-900 to-sky-950'
-                  : 'border-sky-600/20 bg-gradient-to-br from-sky-100 via-slate-100 to-sky-200'
-              }`}
-            >
-              {!imgBroken && (
-                <img
-                  src={activeHighlight.imageUrl}
-                  alt={activeHighlight.activity}
-                  className="block h-full w-full object-cover object-center"
-                  onError={() => setImgBroken(true)}
-                />
-              )}
-              <div
-                className={`pointer-events-none absolute inset-0 ${
-                  isDark
-                    ? 'bg-gradient-to-t from-slate-950/90 via-slate-950/20 to-transparent'
-                    : 'bg-gradient-to-t from-slate-900/80 via-slate-900/15 to-transparent'
-                }`}
+          {!imgBroken && activeHighlight.imageUrl && (
+            <div className="relative mb-2 h-24 w-full overflow-hidden rounded-xl bg-slate-200 dark:bg-slate-800">
+              <img
+                src={activeHighlight.imageUrl}
+                alt={`${arrivedTownName} — ${activeHighlight.activity}`}
+                className="h-full w-full object-cover"
+                loading="lazy"
+                onError={() => setImgBroken(true)}
               />
-              <div
-                className={`absolute top-2 left-2 inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider border ${
-                  isDark
-                    ? 'bg-slate-950/85 border-sky-400/45 text-sky-300'
-                    : 'bg-white/90 border-sky-600/30 text-sky-800'
-                }`}
-              >
-                <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                <span>{arrivedTownName}</span>
-              </div>
-              <div className="absolute bottom-2 left-2.5 right-2.5 text-[11px] font-semibold text-white drop-shadow truncate">
-                {activeHighlight.activity}
-              </div>
             </div>
+          )}
 
-            <p
-              className={`mt-2.5 px-1 text-[12.5px] leading-snug font-medium ${
-                isDark ? 'text-slate-100' : 'text-slate-800'
-              }`}
-            >
-              “{activeHighlight.line}”
-            </p>
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <span className="text-xs font-bold tracking-tight text-sky-600 dark:text-sky-400">
+              {arrivedTownName}
+            </span>
+            <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-sky-500/10 text-sky-700 dark:text-sky-300 truncate">
+              {activeHighlight.activity}
+            </span>
           </div>
 
-          <div
+          <p className="text-xs leading-snug text-slate-700 dark:text-slate-200">
+            {activeHighlight.line}
+          </p>
+
+          <span
             aria-hidden="true"
-            className="kc-thought-tail"
-            style={{ marginLeft: `${puffOffset}px` }}
-          >
-            <span className="kc-puff kc-puff-1" />
-            <span className="kc-puff kc-puff-2" />
-            <span className="kc-puff kc-puff-3" />
-          </div>
+            style={{ left: `calc(50% + ${puffOffset}px)` }}
+            className="pointer-events-none absolute -bottom-1.5 h-3 w-3 -translate-x-1/2 rotate-45 bg-white/95 dark:bg-slate-900/92 border-r border-b border-slate-900/10 dark:border-white/15"
+          />
         </div>
       )}
     </div>
