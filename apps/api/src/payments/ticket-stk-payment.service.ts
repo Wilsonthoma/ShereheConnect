@@ -51,6 +51,16 @@ export class TicketStkPaymentService {
     private readonly notifications: NotificationsService,
   ) {}
 
+  async findPaymentByCheckoutRequestId(checkoutRequestId: string) {
+    return this.prisma.payment.findFirst({
+      where: {
+        checkoutRequestId,
+        paymentType: PaymentType.TICKET_PAYMENT,
+      },
+      select: { id: true, bookingId: true, status: true },
+    });
+  }
+
   private isPromptWindowExpired(createdAt: Date, now: Date): boolean {
     return now.getTime() - createdAt.getTime() >= STK_PROMPT_WINDOW_SECONDS * 1000;
   }
@@ -468,7 +478,7 @@ export class TicketStkPaymentService {
       effectiveStatus === PaymentStatus.PENDING_REVIEW
         ? null
         : effectiveStatus === PaymentStatus.FAILED && !payment.failureReason
-          ? `M-Pesa STK prompt failed`
+          ? 'M-Pesa STK prompt failed'
           : payment.failureReason;
 
     const canRetryPayment = Boolean(
@@ -507,11 +517,17 @@ export class TicketStkPaymentService {
         'STK callback checkout request does not match the payment.',
       );
     }
+
     const resultCode = Number(callback.ResultCode);
     const resultDesc =
       typeof callback.ResultDesc === 'string'
         ? callback.ResultDesc
         : 'Unknown M-Pesa result';
+
+    this.logger.log(
+      `Received ticket STK callback for ${checkoutRequestId} (ResultCode=${resultCode}, ResultDesc=${resultDesc})`,
+    );
+
     const payment = await this.prisma.payment.findFirst({
       where: {
         checkoutRequestId,
@@ -527,6 +543,7 @@ export class TicketStkPaymentService {
         ResultDesc: 'Accepted (untracked ticket request)',
       };
     }
+
     const legacyTimedOutFailure =
       payment.status === PaymentStatus.FAILED &&
       payment.failureReason?.startsWith(STK_TIMEOUT_REASON_PREFIX);
@@ -553,6 +570,7 @@ export class TicketStkPaymentService {
       ],
     };
     const callbackJson = payload as Prisma.InputJsonValue;
+
     if (resultCode !== 0) {
       await this.prisma.$transaction(async (tx) => {
         const updated = await tx.payment.updateMany({
@@ -603,15 +621,38 @@ export class TicketStkPaymentService {
       .toUpperCase();
     const phone = String(values.get('PhoneNumber') ?? payment.mpesaPhone ?? '');
 
-    if (!receipt || !Number.isFinite(amountKes)) {
-      throw new BadRequestException(
-        'Successful ticket STK callback is missing payment details.',
-      );
-    }
     if (!payment.bookingId) {
       throw new BadRequestException(
         'Ticket payment is not associated with a booking.',
       );
+    }
+
+    if (!receipt || !Number.isFinite(amountKes)) {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.payment.updateMany({
+          where: callbackPaymentStatusWhere,
+          data: {
+            status: PaymentStatus.MISMATCHED,
+            mpesaPhone: phone || null,
+            failureReason:
+              'Successful STK callback was missing MpesaReceiptNumber or Amount.',
+            rawCallbackPayload: callbackJson,
+            processedAt: new Date(),
+          },
+        });
+        await tx.paymentEvent.create({
+          data: {
+            bookingId: payment.bookingId,
+            paymentId: payment.id,
+            eventType: 'TICKET_STK_CALLBACK_INCOMPLETE',
+            source: 'STK_CALLBACK',
+            reason:
+              'Successful STK callback was missing MpesaReceiptNumber or Amount.',
+            metadata: { checkoutRequestId },
+          },
+        });
+      });
+      return { ResultCode: 0, ResultDesc: 'Incomplete metadata recorded' };
     }
 
     const receiptOwner = await this.prisma.payment.findFirst({
@@ -794,6 +835,7 @@ export class TicketStkPaymentService {
         });
         return lateChangePayment ? 'credited-late-transfer' : 'allocated';
       });
+
       if (allocationResult === 'credited-late-transfer') {
         void this.prisma.booking
           .findUnique({

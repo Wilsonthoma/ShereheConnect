@@ -118,6 +118,7 @@ describe('PayoutService', () => {
           ResponseDescription: 'Accepted',
         }),
     );
+    configMock.get.mockImplementation(((key: string) => ({ MPESA_B2C_RESULT_URL: 'https://example.test/b2c/result', MPESA_B2C_TIMEOUT_URL: 'https://example.test/b2c/timeout', MPESA_CALLBACK_SECRET: 'sherehe_dev_callback_secret_98765' }[key] ?? '')) as never);
     service = new PayoutService(
       prismaMock as unknown as PrismaService,
       notificationsMock as unknown as NotificationsService,

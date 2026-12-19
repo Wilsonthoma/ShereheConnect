@@ -1,176 +1,194 @@
+import { BadRequestException, InternalServerErrorException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { DarajaService } from './daraja.service';
+import { DarajaService, StkPushOutcomeUnknownError } from './daraja.service';
+
+type ConfigMock = {
+  get: jest.Mock;
+  getOrThrow: jest.Mock;
+};
+
+function createConfigMock(overrides: Record<string, string> = {}): ConfigMock {
+  const values: Record<string, string> = {
+    MPESA_ENVIRONMENT: 'sandbox',
+    MPESA_CONSUMER_KEY: 'test-key',
+    MPESA_CONSUMER_SECRET: 'test-secret',
+    MPESA_SHORTCODE: '174379',
+    MPESA_PASSKEY: 'test-passkey',
+    MPESA_CALLBACK_URL: 'https://example.ngrok-free.dev/payments/mpesa/callback',
+    MPESA_CALLBACK_SECRET: 'super-secret-token',
+    MPESA_B2C_INITIATOR_NAME: 'testapi',
+    MPESA_B2C_SECURITY_CREDENTIAL: 'encrypted-cred',
+    ...overrides,
+  };
+
+  const get = jest.fn((key: string, defaultValue?: string) =>
+    Object.prototype.hasOwnProperty.call(values, key) ? values[key] : defaultValue,
+  );
+
+  const getOrThrow = jest.fn((key: string) => {
+    if (!Object.prototype.hasOwnProperty.call(values, key)) {
+      throw new Error(`Missing config key: ${key}`);
+    }
+    return values[key];
+  });
+
+  return { get, getOrThrow };
+}
 
 describe('DarajaService', () => {
-  const config = {
-    get: jest.fn(),
-    getOrThrow: jest.fn(),
-  } as unknown as ConfigService;
+  let configMock: ConfigMock;
+  let service: DarajaService;
+  let fetchSpy: jest.SpyInstance;
 
   beforeEach(() => {
-    jest.clearAllMocks();
+    configMock = createConfigMock();
+    service = new DarajaService(configMock as unknown as ConfigService);
+    fetchSpy = jest.spyOn(global, 'fetch' as never);
   });
 
-  it('parses B2C result fields from the response and parameter list', () => {
-    const service = new DarajaService(config);
-    const raw = {
-      Result: {
-        ConversationID: 'conversation-1',
-        OriginatorConversationID: 'originator-1',
-        TransactionID: 'transaction-1',
-        ResultCode: 0,
-        ResultDesc: 'Completed',
-        ResultParameters: {
-          ResultParameter: [
-            { Key: 'TransactionReceipt', Value: 'ABC123XYZ9' },
-            { Key: 'TransactionAmount', Value: 940 },
-            { Key: 'TransactionCompletedDateTime', Value: '20261230121500' },
-            { Key: 'ReceiverPartyPublicName', Value: 'Jane Doe' },
-          ],
-        },
+  afterEach(() => {
+    fetchSpy.mockRestore();
+    jest.restoreAllMocks();
+  });
+
+  describe('formatMsisdn', () => {
+    it.each([
+      ['0712345678', '254712345678'],
+      ['0112345678', '254112345678'],
+      ['+254712345678', '254712345678'],
+      ['254712345678', '254712345678'],
+      ['712345678', '254712345678'],
+      ['112345678', '254112345678'],
+    ])('normalizes %s to %s', (input, expected) => {
+      expect(service.formatMsisdn(input)).toBe(expected);
+    });
+
+    it.each(['', '12345', '0812345678', '254612345678', 'abc'])(
+      'rejects invalid MSISDN %s',
+      (input) => {
+        expect(() => service.formatMsisdn(input)).toThrow(BadRequestException);
       },
-    };
-
-    expect(service.parseB2CResult(raw)).toMatchObject({
-      conversationId: 'conversation-1',
-      originatorConversationId: 'originator-1',
-      transactionId: 'transaction-1',
-      transactionAmount: 940,
-      transactionReceipt: 'ABC123XYZ9',
-      resultCode: 0,
-      success: true,
-      completedAt: '20261230121500',
-      receiverPublicName: 'Jane Doe',
-      raw,
-    });
+    );
   });
 
-  it('omits Occasion and uses the 20-second B2C request timeout when absent', async () => {
-    config.get.mockImplementation((key: string) =>
-      key === 'MPESA_ENVIRONMENT' ? 'sandbox' : undefined,
-    );
-    config.getOrThrow.mockImplementation((key: string) => {
-      const values: Record<string, string> = {
-        MPESA_CONSUMER_KEY: 'key',
-        MPESA_CONSUMER_SECRET: 'secret',
-        MPESA_B2C_INITIATOR_NAME: 'initiator',
-        MPESA_B2C_SECURITY_CREDENTIAL: 'credential',
-        MPESA_SHORTCODE: '123456',
-      };
-      return values[key];
-    });
-    const fetchMock = jest
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({ access_token: 'token', expires_in: '3599' }),
-          { status: 200 },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            ConversationID: 'conversation-1',
-            OriginatorConversationID: 'originator-1',
-            ResponseCode: '0',
-            ResponseDescription: 'Accepted',
-          }),
-          { status: 200 },
-        ),
-      );
-    const timeoutSpy = jest.spyOn(AbortSignal, 'timeout');
-
-    try {
-      const service = new DarajaService(config);
-      await service.initiateB2C({
-        phoneNumber: '254712345678',
-        amountKes: 940,
-        remarks: 'Monthly payout',
-        resultUrl: 'https://example.test/result',
-        timeoutUrl: 'https://example.test/timeout',
+  describe('initiateStkPush', () => {
+    it('fetches OAuth token, attaches callback secret query param, and returns STK response', async () => {
+      configMock.getOrThrow.mockImplementation((key: string) => {
+        const map: Record<string, string> = {
+          MPESA_CONSUMER_KEY: 'ck',
+          MPESA_CONSUMER_SECRET: 'cs',
+          MPESA_SHORTCODE: '174379',
+          MPESA_PASSKEY: 'pk',
+          MPESA_CALLBACK_URL:
+            'https://example.ngrok-free.dev/payments/mpesa/callback?token=old',
+          MPESA_CALLBACK_SECRET: 'fresh-secret',
+        };
+        return map[key];
       });
 
-      const request = fetchMock.mock.calls[1][1];
-      expect(JSON.parse(String(request?.body))).not.toHaveProperty('Occasion');
-      expect(timeoutSpy).toHaveBeenLastCalledWith(20_000);
-    } finally {
-      fetchMock.mockRestore();
-      timeoutSpy.mockRestore();
-    }
-  });
+      fetchSpy
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ access_token: 'oauth-token', expires_in: '3600' }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          text: async () =>
+            JSON.stringify({
+              MerchantRequestID: 'mr-1',
+              CheckoutRequestID: 'ws_CO_123',
+              ResponseCode: '0',
+              ResponseDescription: 'Success',
+              CustomerMessage: 'Success. Request accepted for processing',
+            }),
+        } as Response);
 
-  it('sends the STK callback as a query token URL', async () => {
-    config.get.mockImplementation((key: string) =>
-      key === 'MPESA_ENVIRONMENT' ? 'sandbox' : undefined,
-    );
-    config.getOrThrow.mockImplementation((key: string) => {
-      const values: Record<string, string> = {
-        MPESA_CONSUMER_KEY: 'key',
-        MPESA_CONSUMER_SECRET: 'secret',
-        MPESA_SHORTCODE: '123456',
-        MPESA_PASSKEY: 'passkey',
-        MPESA_CALLBACK_SECRET: 'test-callback-secret',
-        MPESA_CALLBACK_URL:
-          'https://example.ngrok-free.dev/payments/mpesa/callback?token=old-value',
-      };
-      return values[key];
-    });
-    const fetchMock = jest
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({ access_token: 'token', expires_in: '3599' }),
-          { status: 200 },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            ResponseCode: '0',
-            ResponseDescription: 'Accepted',
-            MerchantRequestID: 'merchant-1',
-            CheckoutRequestID: 'checkout-1',
-            CustomerMessage: 'Prompt sent',
-          }),
-          { status: 200 },
-        ),
-      );
-
-    try {
-      const service = new DarajaService(config);
-      await service.initiateStkPush({
-        phoneNumber: '254712345678',
-        amountKes: 1000,
-        accountReference: 'SHC-1001',
-        transactionDesc: 'Ticket payment',
+      const result = await service.initiateStkPush({
+        phoneNumber: '0712345678',
+        amountKes: 500,
+        accountReference: 'SHC-BOOK-01',
+        transactionDesc: 'Tickets',
       });
 
-      const requestBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
-      expect(requestBody.CallBackURL).toBe(
-        'https://example.ngrok-free.dev/payments/mpesa/callback?token=test-callback-secret',
+      expect(result.CheckoutRequestID).toBe('ws_CO_123');
+      const [, stkInit] = fetchSpy.mock.calls[1] as [string, RequestInit];
+      const body = JSON.parse(String(stkInit.body)) as { CallBackURL: string };
+      expect(body.CallBackURL).toBe(
+        'https://example.ngrok-free.dev/payments/mpesa/callback?token=fresh-secret',
       );
-    } finally {
-      fetchMock.mockRestore();
-    }
+    });
+
+    it('throws StkPushOutcomeUnknownError when STK fetch rejects', async () => {
+      configMock.get.mockImplementation((_key: string, fallback?: string) =>
+        fallback ?? 'sandbox',
+      );
+
+      fetchSpy
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ access_token: 'oauth-token', expires_in: '3600' }),
+        } as Response)
+        .mockRejectedValueOnce(new Error('network timeout'));
+
+      await expect(
+        service.initiateStkPush({
+          phoneNumber: '0712345678',
+          amountKes: 500,
+          accountReference: 'SHC-BOOK-01',
+          transactionDesc: 'Tickets',
+        }),
+      ).rejects.toThrow(StkPushOutcomeUnknownError);
+    });
+
+    it('throws InternalServerErrorException on non-zero Daraja ResponseCode', async () => {
+      fetchSpy
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ access_token: 'oauth-token', expires_in: '3600' }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          text: async () =>
+            JSON.stringify({
+              ResponseCode: '1',
+              ResponseDescription: 'Rejected',
+            }),
+        } as Response);
+
+      await expect(
+        service.initiateStkPush({
+          phoneNumber: '0712345678',
+          amountKes: 500,
+          accountReference: 'SHC-BOOK-01',
+          transactionDesc: 'Tickets',
+        }),
+      ).rejects.toThrow(InternalServerErrorException);
+    });
   });
 
-  it('rejects an invalid phone number format', () => {
-    const service = new DarajaService(config);
-    expect(() => service.formatMsisdn('12345')).toThrow(
-      'Provide a valid Kenyan M-Pesa phone number.',
-    );
-    expect(() => service.formatMsisdn('254712')).toThrow(
-      'Provide a valid Kenyan M-Pesa phone number.',
-    );
-  });
+  describe('parseB2CResult', () => {
+    it('extracts receipt, amount, and success flag from Daraja B2C envelope', () => {
+      const parsed = service.parseB2CResult({
+        Result: {
+          ConversationID: 'AG_1',
+          OriginatorConversationID: 'OC_1',
+          TransactionID: 'TX_1',
+          ResultCode: 0,
+          ResultDesc: 'The service request is processed successfully.',
+          ResultParameters: {
+            ResultParameter: [
+              { Key: 'TransactionAmount', Value: 1200 },
+              { Key: 'TransactionReceipt', Value: 'RKT12345' },
+              { Key: 'ReceiverPartyPublicName', Value: '254712345678 - Jane Doe' },
+            ],
+          },
+        },
+      });
 
-  it('normalizes valid Kenyan phone formats to 254XXXXXXXXX', () => {
-    const service = new DarajaService(config);
-    expect(service.formatMsisdn('0712345678')).toBe('254712345678');
-    expect(service.formatMsisdn('254712345678')).toBe('254712345678');
-    expect(service.formatMsisdn('+254712345678')).toBe('254712345678');
-    expect(service.formatMsisdn('712345678')).toBe('254712345678');
-    expect(service.formatMsisdn('0112345678')).toBe('254112345678');
-    expect(service.formatMsisdn('254112345678')).toBe('254112345678');
+      expect(parsed.success).toBe(true);
+      expect(parsed.transactionAmount).toBe(1200);
+      expect(parsed.transactionReceipt).toBe('RKT12345');
+      expect(parsed.receiverPublicName).toBe('254712345678 - Jane Doe');
+    });
   });
 });

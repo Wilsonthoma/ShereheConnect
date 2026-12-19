@@ -114,8 +114,7 @@ export class DarajaService {
 
   /**
    * Builds the STK CallbackURL with the callback secret attached as `?token=`.
-   * Accepts MPESA_CALLBACK_URL with or without an existing token query —
-   * replaces any existing token with MPESA_CALLBACK_SECRET.
+   * Accepts MPESA_CALLBACK_URL ending with `/payments/mpesa/callback` or `/payments/mpesa/stk-callback`.
    */
   private getStkCallbackUrl(): string {
     let callbackUrl: URL;
@@ -136,14 +135,19 @@ export class DarajaService {
       );
     }
 
-    // Normalize the path — strip any legacy `/mpesa/callback/<secret>` suffix.
-    const expectedPath = '/payments/mpesa/callback';
-    if (!callbackUrl.pathname.endsWith(expectedPath)) {
+    const allowedPaths = [
+      '/payments/mpesa/callback',
+      '/payments/mpesa/stk-callback',
+    ];
+    const matchedPath = allowedPaths.find((p) =>
+      callbackUrl.pathname.endsWith(p),
+    );
+    if (!matchedPath) {
       throw new InternalServerErrorException(
-        `MPESA_CALLBACK_URL must end with ${expectedPath}.`,
+        `MPESA_CALLBACK_URL must end with ${allowedPaths.join(' or ')}.`,
       );
     }
-    callbackUrl.pathname = expectedPath;
+    callbackUrl.pathname = matchedPath;
 
     callbackUrl.search = '';
     callbackUrl.searchParams.set('token', callbackSecret);
