@@ -57,6 +57,8 @@ export default function OrganizerPayoutsPage() {
   const [fallbackPhone, setFallbackPhone] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [requesting, setRequesting] = useState(false);
+  const [requestNotice, setRequestNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -108,6 +110,56 @@ export default function OrganizerPayoutsPage() {
   const attentionCount = payouts.filter((payout) =>
     ['PENDING_REVIEW', 'MANUAL_REQUIRED', 'FAILED'].includes(payout.status),
   ).length;
+  const hasActiveRequest = payouts.some((payout) =>
+    ['PENDING', 'PROCESSING', 'PENDING_REVIEW', 'MANUAL_REQUIRED'].includes(
+      payout.status,
+    ),
+  );
+  const destinationPhone = defaultMethod?.phoneNumber || fallbackPhone || null;
+  const canRequestPayout =
+    !loading &&
+    !requesting &&
+    !hasActiveRequest &&
+    Boolean(destinationPhone) &&
+    (summary?.estimatedNetKes ?? 0) > 0;
+
+  const handleRequestPayout = async () => {
+    if (!canRequestPayout) return;
+    setRequesting(true);
+    setRequestNotice(null);
+    setError(null);
+
+    try {
+      const api = payoutsApi as typeof payoutsApi & {
+        requestPayout?: () => Promise<OrganizerPayout>;
+      };
+      if (typeof api.requestPayout === 'function') {
+        await api.requestPayout();
+      } else {
+        const res = await fetch('/api/payouts/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+        });
+        if (!res.ok) {
+          const data = (await res.json().catch(() => null)) as {
+            message?: string;
+          } | null;
+          throw new Error(
+            data?.message || 'Failed to submit payout request.',
+          );
+        }
+      }
+      setRequestNotice(
+        'Payout request submitted. An administrator will review and send it.',
+      );
+      await load();
+    } catch (reqError: unknown) {
+      setError(errorMessage(reqError));
+    } finally {
+      setRequesting(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -117,18 +169,27 @@ export default function OrganizerPayoutsPage() {
             Payouts
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Track monthly ticket settlements and view your default onboarding
-            payout number.
+            Request ticket settlements on demand and track admin approval and
+            M-Pesa B2C disbursement.
           </p>
         </div>
-        <Button
-          type="button"
-          variant="secondary"
-          disabled={loading}
-          onClick={() => void load()}
-        >
-          {loading ? 'Refreshing...' : 'Refresh'}
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={loading || requesting}
+            onClick={() => void load()}
+          >
+            {loading ? 'Refreshing...' : 'Refresh'}
+          </Button>
+          <Button
+            type="button"
+            disabled={!canRequestPayout}
+            onClick={() => void handleRequestPayout()}
+          >
+            {requesting ? 'Requesting...' : 'Request payout'}
+          </Button>
+        </div>
       </div>
 
       {error && (
@@ -138,6 +199,15 @@ export default function OrganizerPayoutsPage() {
         >
           <span className="font-semibold">Error: </span>
           {error}
+        </div>
+      )}
+
+      {requestNotice && (
+        <div
+          role="status"
+          className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200"
+        >
+          {requestNotice}
         </div>
       )}
 
@@ -156,7 +226,7 @@ export default function OrganizerPayoutsPage() {
         <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-medium text-slate-500 dark:text-slate-400">
-              Estimated next payout
+              Available for payout request
             </h2>
             <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
               {formatCommissionPercent(summary?.feeRateBps)} commission
@@ -195,11 +265,15 @@ export default function OrganizerPayoutsPage() {
                   </dd>
                 </div>
               </dl>
-              {summary?.nextPayoutAt && (
-                <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
-                  Monthly payout: {formatDateTime(summary.nextPayoutAt)}
-                </p>
-              )}
+              <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                {hasActiveRequest
+                  ? 'A payout request is already awaiting review or disbursement.'
+                  : !destinationPhone
+                    ? 'Assign a default payout phone before requesting.'
+                    : (summary?.estimatedNetKes ?? 0) <= 0
+                      ? 'No eligible balance available to request yet.'
+                      : 'Payouts are manual: submit a request for admin approval and B2C transfer.'}
+              </p>
             </>
           )}
         </section>
@@ -219,10 +293,10 @@ export default function OrganizerPayoutsPage() {
 
           {loading ? (
             <div className="mt-4 h-16 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
-          ) : defaultMethod || fallbackPhone ? (
+          ) : destinationPhone ? (
             <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-800/50">
               <p className="font-mono text-base font-semibold text-slate-900 dark:text-white">
-                {defaultMethod?.phoneNumber || fallbackPhone}
+                {destinationPhone}
               </p>
               <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
                 {defaultMethod
@@ -239,8 +313,8 @@ export default function OrganizerPayoutsPage() {
 
           <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
             Changes to your payout number are handled by an administrator upon
-            request. Payouts run monthly: 3% commission for active subscribers,
-            6% for standard accounts.
+            request. Commission: 3% for active subscribers, 6% for standard
+            accounts.
           </p>
         </section>
       </div>
@@ -287,8 +361,8 @@ export default function OrganizerPayoutsPage() {
           </div>
         ) : payouts.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
-            No payouts yet. Eligible confirmed bookings will appear here after
-            the event and settlement period.
+            No payouts yet. Once eligible bookings settle, click Request payout
+            above to submit a request.
           </div>
         ) : (
           <div className="overflow-x-auto">

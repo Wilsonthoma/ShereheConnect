@@ -215,11 +215,6 @@ export default function OrganizerDashboardPage() {
                   ? `Last payout: KES ${lastPayout.netKes.toLocaleString()} on ${new Date(lastPayout.processedAt ?? lastPayout.createdAt).toLocaleDateString()}${lastPayout.b2cReceipt ? ` · Receipt ${lastPayout.b2cReceipt}` : ''}`
                   : 'No completed payout yet.'}
               </p>
-              {!profile?.payoutPhone && (
-                <p className="mt-2 text-sm font-medium text-amber-700 dark:text-amber-300">
-                  Add your M-Pesa payout number to receive settlements.
-                </p>
-              )}
               {payoutError && (
                 <p role="alert" className="mt-2 text-xs text-red-600">
                   {payoutError}
@@ -231,7 +226,7 @@ export default function OrganizerDashboardPage() {
             href="/organizer/payouts"
             className="inline-flex items-center gap-2 rounded-full bg-brand-gradient px-4 py-2 text-sm font-semibold text-white"
           >
-            {profile?.payoutPhone ? 'Manage payouts' : 'Add payout number'}
+            Manage payouts
             <ArrowRight className="h-4 w-4" />
           </Link>
         </div>

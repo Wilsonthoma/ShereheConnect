@@ -6,10 +6,8 @@ import {
   payoutsApi,
   type OrganizerPayout,
   type PayoutStatus,
-  type PlatformSetting,
 } from '@/lib/payoutsApi';
 import { toast } from '@/lib/toast';
-import { paymentsApi } from '@/lib/paymentsApi';
 
 const STATUSES: Array<PayoutStatus | 'ALL'> = [
   'ALL',
@@ -20,14 +18,8 @@ const STATUSES: Array<PayoutStatus | 'ALL'> = [
   'FAILED',
   'REVERSED',
   'MANUAL_REQUIRED',
+  'REJECTED',
 ];
-
-type OrganizerPayoutPhoneRecord = {
-  organizerId: string;
-  businessName?: string | null;
-  payoutPhone: string | null;
-  payoutMethodId?: string | null;
-};
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Something went wrong.';
@@ -51,6 +43,7 @@ function statusBadgeClass(status: string): string {
       return 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300';
     case 'FAILED':
     case 'REVERSED':
+    case 'REJECTED':
       return 'bg-red-100 text-red-800 dark:bg-red-950/50 dark:text-red-300';
     default:
       return 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300';
@@ -59,29 +52,13 @@ function statusBadgeClass(status: string): string {
 
 export default function AdminPayoutsPage() {
   const [payouts, setPayouts] = useState<OrganizerPayout[]>([]);
-  const [settings, setSettings] = useState<PlatformSetting[]>([]);
   const [status, setStatus] = useState<PayoutStatus | 'ALL'>('ALL');
   const [loading, setLoading] = useState(true);
-  const [running, setRunning] = useState(false);
-  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [sendingId, setSendingId] = useState<string | null>(null);
+  const [rejectingId, setRejectingId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [manualId, setManualId] = useState<string | null>(null);
   const [reconcilingId, setReconcilingId] = useState<string | null>(null);
-
-  // Grant subscription state
-  const [granting, setGranting] = useState(false);
-  const [organizerUserId, setOrganizerUserId] = useState('');
-  const [planCode, setPlanCode] = useState('PRO');
-  const [months, setMonths] = useState('1');
-
-  // Admin CRUD for organizer default payout phone
-  const [targetOrganizerId, setTargetOrganizerId] = useState('');
-  const [payoutPhoneInput, setPayoutPhoneInput] = useState('');
-  const [phoneChangeReason, setPhoneChangeReason] = useState('');
-  const [phoneRecord, setPhoneRecord] =
-    useState<OrganizerPayoutPhoneRecord | null>(null);
-  const [phoneBusy, setPhoneBusy] = useState(false);
-
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -89,12 +66,8 @@ export default function AdminPayoutsPage() {
     setError(null);
     try {
       const filter = status === 'ALL' ? undefined : { status };
-      const [items, rows] = await Promise.all([
-        payoutsApi.listAllPayouts(filter),
-        payoutsApi.getSettings(),
-      ]);
+      const items = await payoutsApi.listAllPayouts(filter);
       setPayouts(items);
-      setSettings(rows);
     } catch (loadError: unknown) {
       setError(errorMessage(loadError));
     } finally {
@@ -106,37 +79,48 @@ export default function AdminPayoutsPage() {
     void load();
   }, [load]);
 
-  const run = async () => {
-    if (!window.confirm('Start a payout run for all eligible organizers?')) {
+  const approveAndSend = async (payout: OrganizerPayout) => {
+    const destination =
+      payout.organizer?.payoutPhone || payout.mpesaPhone || 'default number';
+    if (
+      !window.confirm(
+        `Send M-Pesa B2C payout of KES ${payout.netKes.toLocaleString()} to ${destination}?`,
+      )
+    ) {
       return;
     }
-    setRunning(true);
+    setSendingId(payout.id);
     setError(null);
     try {
-      const result = await payoutsApi.runPayouts();
-      if (result.disabled) {
-        toast.warning(
-          'Payouts are disabled',
-          'Enable payouts in platform settings before starting a run.',
-        );
-      } else if (result.locked) {
-        toast.info(
-          'Payout run already in progress',
-          'Wait for the current run to finish.',
-        );
-      } else {
-        toast.success(
-          'Payout run finished',
-          `${result.processed} processing · ${result.pendingReview ?? 0} under review · ${result.skipped} skipped · ${result.failed} failed`,
-        );
-      }
+      await payoutsApi.approveAndSendPayout(payout.id);
+      toast.success('Payout sent', 'M-Pesa B2C transfer initiated.');
       await load();
-    } catch (runError: unknown) {
-      const message = errorMessage(runError);
+    } catch (sendError: unknown) {
+      const message = errorMessage(sendError);
       setError(message);
-      toast.error('Payout run failed', message);
+      toast.error('Could not send payout', message);
     } finally {
-      setRunning(false);
+      setSendingId(null);
+    }
+  };
+
+  const rejectRequest = async (payout: OrganizerPayout) => {
+    const reason = window.prompt(
+      'Reason for rejecting this payout request (optional):',
+    );
+    if (reason === null) return;
+    setRejectingId(payout.id);
+    setError(null);
+    try {
+      await payoutsApi.rejectPayout(payout.id, reason.trim() || undefined);
+      toast.success('Payout request rejected');
+      await load();
+    } catch (rejectError: unknown) {
+      const message = errorMessage(rejectError);
+      setError(message);
+      toast.error('Could not reject payout', message);
+    } finally {
+      setRejectingId(null);
     }
   };
 
@@ -160,36 +144,14 @@ export default function AdminPayoutsPage() {
     }
   };
 
-  const grantSubscription = async (
-    event: React.FormEvent<HTMLFormElement>,
-  ) => {
-    event.preventDefault();
-    setError(null);
-    setGranting(true);
-    try {
-      await paymentsApi.grantOrganizerSubscription({
-        organizerUserId: organizerUserId.trim(),
-        planCode,
-        months: Number(months),
-      });
-      toast.success('Subscription granted');
-      setOrganizerUserId('');
-    } catch (grantError: unknown) {
-      const message = errorMessage(grantError);
-      setError(message);
-      toast.error('Could not grant subscription', message);
-    } finally {
-      setGranting(false);
-    }
-  };
-
   const retry = async (payout: OrganizerPayout) => {
     if (
       !window.confirm(
         `Retry the payout of KES ${payout.netKes.toLocaleString()}?`,
       )
-    )
+    ) {
       return;
+    }
     setRetryingId(payout.id);
     setError(null);
     try {
@@ -241,186 +203,10 @@ export default function AdminPayoutsPage() {
     }
   };
 
-  const saveSetting = async (
-    event: React.FormEvent<HTMLFormElement>,
-    setting: PlatformSetting,
-  ) => {
-    event.preventDefault();
-    const formData = new FormData(event.currentTarget);
-    const value = String(formData.get('value') ?? '').trim();
-    if (!value) {
-      setError('Setting value cannot be empty.');
-      return;
-    }
-    setSavingKey(setting.key);
-    setError(null);
-    try {
-      const saved = await payoutsApi.setSetting(setting.key, value);
-      setSettings((current) =>
-        current.map((row) => (row.key === saved.key ? saved : row)),
-      );
-      toast.success('Setting saved');
-    } catch (saveError: unknown) {
-      const message = errorMessage(saveError);
-      setError(message);
-      toast.error('Could not save setting', message);
-    } finally {
-      setSavingKey(null);
-    }
-  };
-
-  const fetchOrganizerPhone = async (orgId: string) => {
-    const cleanId = orgId.trim();
-    if (!cleanId) {
-      setError('Enter an organizer ID first.');
-      return;
-    }
-    setPhoneBusy(true);
-    setError(null);
-    try {
-      const response = await fetch(
-        `/api/admin/organizers/${encodeURIComponent(cleanId)}/payout-phone`,
-        { credentials: 'include' },
-      );
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(
-          data?.message || 'Could not load organizer payout phone.',
-        );
-      }
-      const record: OrganizerPayoutPhoneRecord = {
-        organizerId: data.organizerId ?? data.id ?? cleanId,
-        businessName: data.businessName ?? null,
-        payoutPhone: data.payoutPhone ?? null,
-        payoutMethodId: data.payoutMethodId ?? null,
-      };
-      setPhoneRecord(record);
-      setPayoutPhoneInput(record.payoutPhone ?? '');
-    } catch (fetchError: unknown) {
-      setError(errorMessage(fetchError));
-    } finally {
-      setPhoneBusy(false);
-    }
-  };
-
-  const saveOrganizerPhone = async (
-    event: React.FormEvent<HTMLFormElement>,
-  ) => {
-    event.preventDefault();
-    const cleanId = targetOrganizerId.trim();
-    const cleanPhone = payoutPhoneInput.trim();
-    if (!cleanId) {
-      setError('Organizer ID is required.');
-      return;
-    }
-    if (!cleanPhone) {
-      setError('Enter a valid M-Pesa payout phone number.');
-      return;
-    }
-
-    setPhoneBusy(true);
-    setError(null);
-    try {
-      const response = await fetch(
-        `/api/admin/organizers/${encodeURIComponent(cleanId)}/payout-phone`,
-        {
-          method: 'PATCH',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            phoneNumber: cleanPhone,
-            reason: phoneChangeReason.trim() || undefined,
-          }),
-        },
-      );
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(
-          data?.message || 'Could not update organizer payout phone.',
-        );
-      }
-      const record: OrganizerPayoutPhoneRecord = {
-        organizerId: data.organizerId ?? data.id ?? cleanId,
-        businessName: data.businessName ?? phoneRecord?.businessName ?? null,
-        payoutPhone: data.payoutPhone ?? cleanPhone,
-        payoutMethodId: data.payoutMethodId ?? phoneRecord?.payoutMethodId ?? null,
-      };
-      setPhoneRecord(record);
-      setPhoneChangeReason('');
-      toast.success('Organizer payout phone updated');
-      await load();
-    } catch (saveError: unknown) {
-      const message = errorMessage(saveError);
-      setError(message);
-      toast.error('Could not update payout phone', message);
-    } finally {
-      setPhoneBusy(false);
-    }
-  };
-
-  const clearOrganizerPhone = async () => {
-    const cleanId = targetOrganizerId.trim();
-    if (!cleanId) {
-      setError('Organizer ID is required.');
-      return;
-    }
-    if (
-      !window.confirm(
-        `Remove the default payout phone number for organizer ${cleanId}? Automated payouts will be skipped until set again.`,
-      )
-    ) {
-      return;
-    }
-
-    setPhoneBusy(true);
-    setError(null);
-    try {
-      const response = await fetch(
-        `/api/admin/organizers/${encodeURIComponent(cleanId)}/payout-phone`,
-        {
-          method: 'DELETE',
-          credentials: 'include',
-        },
-      );
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(
-          data?.message || 'Could not clear organizer payout phone.',
-        );
-      }
-      setPhoneRecord({
-        organizerId: cleanId,
-        businessName: phoneRecord?.businessName ?? null,
-        payoutPhone: null,
-        payoutMethodId: phoneRecord?.payoutMethodId ?? null,
-      });
-      setPayoutPhoneInput('');
-      toast.success('Organizer payout phone removed');
-      await load();
-    } catch (clearError: unknown) {
-      const message = errorMessage(clearError);
-      setError(message);
-      toast.error('Could not remove payout phone', message);
-    } finally {
-      setPhoneBusy(false);
-    }
-  };
-
-  const selectPayoutForPhoneEdit = (payout: OrganizerPayout) => {
-    const currentPhone =
-      payout.organizer?.payoutPhone || payout.mpesaPhone || '';
-    setTargetOrganizerId(payout.organizerId);
-    setPayoutPhoneInput(currentPhone);
-    setPhoneRecord({
-      organizerId: payout.organizerId,
-      businessName: payout.organizer?.businessName ?? null,
-      payoutPhone: currentPhone || null,
-    });
-  };
-
-  // Defensive: payouts should always be an array (API client normalizes), but
-  // guard anyway in case the shape regresses.
   const safePayouts: OrganizerPayout[] = Array.isArray(payouts) ? payouts : [];
+  const pendingRequestCount = safePayouts.filter(
+    (p) => p.status === 'PENDING',
+  ).length;
   const reviewCount = safePayouts.filter((p) =>
     ['PENDING_REVIEW', 'MANUAL_REQUIRED', 'FAILED'].includes(p.status),
   ).length;
@@ -430,32 +216,21 @@ export default function AdminPayoutsPage() {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="heading-display text-2xl text-slate-900 dark:text-white">
-            Payout administration
+            Payout requests
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Review monthly organizer settlements, run eligible payouts, manage
-            organizer payout numbers, and configure commission policy.
+            Review organizers who requested a payout and send M-Pesa B2C funds
+            to the requested organizer.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            disabled={loading || running}
-            onClick={() => void load()}
-          >
-            {loading ? 'Refreshing...' : 'Refresh'}
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            isLoading={running}
-            disabled={running}
-            onClick={() => void run()}
-          >
-            {running ? 'Running payouts...' : 'Run monthly payouts'}
-          </Button>
-        </div>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={loading}
+          onClick={() => void load()}
+        >
+          {loading ? 'Refreshing...' : 'Refresh'}
+        </Button>
       </div>
 
       {error && (
@@ -468,6 +243,19 @@ export default function AdminPayoutsPage() {
         </div>
       )}
 
+      {pendingRequestCount > 0 && (
+        <div
+          role="status"
+          className="rounded-xl border border-sky-300 bg-sky-50 px-4 py-3 text-sm text-sky-900 dark:border-sky-900 dark:bg-sky-950/30 dark:text-sky-200"
+        >
+          {pendingRequestCount}{' '}
+          {pendingRequestCount === 1
+            ? 'organizer is'
+            : 'organizers are'}{' '}
+          waiting for payout disbursement.
+        </div>
+      )}
+
       {reviewCount > 0 && (
         <div
           role="status"
@@ -475,9 +263,9 @@ export default function AdminPayoutsPage() {
         >
           {reviewCount}{' '}
           {reviewCount === 1
-            ? 'payout currently requires'
-            : 'payouts currently require'}{' '}
-          reconciliation, manual handling, or retry.
+            ? 'payout needs'
+            : 'payouts need'}{' '}
+          reconciliation, manual confirmation, or retry.
         </div>
       )}
 
@@ -485,11 +273,11 @@ export default function AdminPayoutsPage() {
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-4 dark:border-slate-800">
           <div>
             <h2 className="font-bold text-slate-900 dark:text-white">
-              Organizer payouts
+              Requested payouts
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Showing {safePayouts.length}{' '}
-              {safePayouts.length === 1 ? 'payout' : 'payouts'}
+              {safePayouts.length === 1 ? 'request' : 'requests'}
             </p>
           </div>
           <label className="flex items-center gap-2 text-sm">
@@ -512,15 +300,15 @@ export default function AdminPayoutsPage() {
 
         {loading ? (
           <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
-            Loading payouts...
+            Loading payout requests...
           </div>
         ) : safePayouts.length === 0 ? (
           <p className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
-            No payouts match this filter.
+            No payout requests match this filter.
           </p>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[960px] text-left text-sm">
+            <table className="w-full min-w-[920px] text-left text-sm">
               <thead className="bg-slate-50 text-xs uppercase tracking-wider text-slate-500 dark:bg-slate-800 dark:text-slate-400">
                 <tr>
                   <th className="p-3">Organizer</th>
@@ -546,16 +334,9 @@ export default function AdminPayoutsPage() {
                         <p className="font-medium text-slate-900 dark:text-white">
                           {payout.organizer?.businessName || payout.organizerId}
                         </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Default phone: {displayPhone}
+                        <p className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                          {displayPhone}
                         </p>
-                        <button
-                          type="button"
-                          onClick={() => selectPayoutForPhoneEdit(payout)}
-                          className="mt-1 text-xs font-medium text-[#1A8CC4] hover:underline"
-                        >
-                          Manage payout phone
-                        </button>
                       </td>
                       <td className="p-3 text-xs whitespace-nowrap text-slate-700 dark:text-slate-300">
                         {formatDate(payout.periodStart)} –{' '}
@@ -584,13 +365,41 @@ export default function AdminPayoutsPage() {
                           {payout.status}
                         </span>
                         <p className="mt-1 max-w-56 text-xs text-slate-500 dark:text-slate-400">
-                          {payout.b2cReceipt ||
-                            payout.failureReason ||
-                            '—'}
+                          {payout.b2cReceipt || payout.failureReason || '—'}
                         </p>
                       </td>
                       <td className="p-3">
                         <div className="flex flex-wrap gap-2">
+                          {payout.status === 'PENDING' && (
+                            <>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="primary"
+                                isLoading={sendingId === payout.id}
+                                disabled={
+                                  sendingId === payout.id ||
+                                  rejectingId === payout.id
+                                }
+                                onClick={() => void approveAndSend(payout)}
+                              >
+                                Send payout
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                isLoading={rejectingId === payout.id}
+                                disabled={
+                                  sendingId === payout.id ||
+                                  rejectingId === payout.id
+                                }
+                                onClick={() => void rejectRequest(payout)}
+                              >
+                                Reject
+                              </Button>
+                            </>
+                          )}
                           {payout.status === 'FAILED' && (
                             <Button
                               type="button"
@@ -650,222 +459,6 @@ export default function AdminPayoutsPage() {
             </table>
           </div>
         )}
-      </section>
-
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="font-bold text-slate-900 dark:text-white">
-          Organizer default payout phone (Admin CRUD)
-        </h2>
-        <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-          Organizers cannot self-edit their default payout number. Use this
-          tool when an organizer requests an official update or removal.
-        </p>
-
-        <form
-          onSubmit={(event) => void saveOrganizerPhone(event)}
-          className="mt-4 space-y-3"
-        >
-          <div className="grid gap-3 sm:grid-cols-3">
-            <div className="sm:col-span-2">
-              <label
-                htmlFor="admin-target-organizer-id"
-                className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300"
-              >
-                Organizer ID
-              </label>
-              <div className="flex gap-2">
-                <input
-                  id="admin-target-organizer-id"
-                  required
-                  value={targetOrganizerId}
-                  onChange={(event) =>
-                    setTargetOrganizerId(event.target.value)
-                  }
-                  placeholder="Organizer ID or UUID"
-                  className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-                />
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={phoneBusy}
-                  onClick={() => void fetchOrganizerPhone(targetOrganizerId)}
-                >
-                  Load current
-                </Button>
-              </div>
-            </div>
-
-            <div>
-              <label
-                htmlFor="admin-payout-phone"
-                className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300"
-              >
-                M-Pesa payout phone
-              </label>
-              <input
-                id="admin-payout-phone"
-                required
-                value={payoutPhoneInput}
-                onChange={(event) => setPayoutPhoneInput(event.target.value)}
-                placeholder="e.g. 254712345678"
-                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label
-              htmlFor="admin-payout-phone-reason"
-              className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300"
-            >
-              Change request note (optional)
-            </label>
-            <input
-              id="admin-payout-phone-reason"
-              value={phoneChangeReason}
-              onChange={(event) => setPhoneChangeReason(event.target.value)}
-              placeholder="Ticket or organizer request reference"
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-            />
-          </div>
-
-          {phoneRecord && (
-            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300">
-              <span className="font-semibold">Loaded record:</span>{' '}
-              {phoneRecord.businessName || phoneRecord.organizerId} · Current
-              phone:{' '}
-              <span className="font-mono font-semibold">
-                {phoneRecord.payoutPhone || 'None set'}
-              </span>
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="submit"
-              variant="primary"
-              isLoading={phoneBusy}
-              disabled={phoneBusy}
-            >
-              Save payout phone
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={phoneBusy || !targetOrganizerId.trim()}
-              onClick={() => void clearOrganizerPhone()}
-            >
-              Clear payout phone
-            </Button>
-          </div>
-        </form>
-      </section>
-
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="font-bold text-slate-900 dark:text-white">
-          Grant organizer subscription
-        </h2>
-        <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-          Active subscribers receive the reduced 3% payout commission.
-        </p>
-        <form
-          onSubmit={(event) => void grantSubscription(event)}
-          className="mt-4 grid gap-3 sm:grid-cols-4"
-        >
-          <input
-            required
-            aria-label="Organizer user ID"
-            value={organizerUserId}
-            onChange={(event) => setOrganizerUserId(event.target.value)}
-            placeholder="Organizer user UUID"
-            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white sm:col-span-2"
-          />
-          <select
-            aria-label="Subscription plan"
-            value={planCode}
-            onChange={(event) => setPlanCode(event.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-          >
-            <option value="PRO">Pro</option>
-            <option value="BUSINESS">Business</option>
-          </select>
-          <input
-            type="number"
-            min="1"
-            max="36"
-            required
-            aria-label="Subscription months"
-            value={months}
-            onChange={(event) => setMonths(event.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-          />
-          <div className="sm:col-span-4">
-            <Button
-              type="submit"
-              variant="outline"
-              isLoading={granting}
-              disabled={granting}
-            >
-              {granting ? 'Granting...' : 'Grant subscription'}
-            </Button>
-          </div>
-        </form>
-      </section>
-
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="font-bold text-slate-900 dark:text-white">
-          Platform settings
-        </h2>
-        <div className="mt-4 space-y-3">
-          {settings.map((setting) => (
-            <form
-              key={setting.key}
-              className="flex flex-wrap items-center gap-3"
-              onSubmit={(event) => void saveSetting(event, setting)}
-            >
-              <label
-                htmlFor={`setting-${setting.key}`}
-                className="w-full text-sm font-medium text-slate-800 dark:text-slate-200 sm:w-64"
-              >
-                {setting.key}
-              </label>
-              {setting.key === 'payouts_enabled' ? (
-                <select
-                  id={`setting-${setting.key}`}
-                  name="value"
-                  defaultValue={setting.value}
-                  className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-                >
-                  <option value="true">Enabled</option>
-                  <option value="false">Disabled</option>
-                </select>
-              ) : (
-                <input
-                  id={`setting-${setting.key}`}
-                  name="value"
-                  defaultValue={setting.value}
-                  inputMode="numeric"
-                  className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-                />
-              )}
-              <Button
-                type="submit"
-                size="sm"
-                variant="outline"
-                isLoading={savingKey === setting.key}
-                disabled={savingKey === setting.key}
-              >
-                {savingKey === setting.key ? 'Saving...' : 'Save'}
-              </Button>
-            </form>
-          ))}
-          {!loading && settings.length === 0 && (
-            <p className="text-sm text-slate-500 dark:text-slate-400">
-              No settings are configured.
-            </p>
-          )}
-        </div>
       </section>
     </div>
   );

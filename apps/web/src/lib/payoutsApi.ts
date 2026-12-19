@@ -7,7 +7,8 @@ export type PayoutStatus =
   | 'COMPLETED'
   | 'FAILED'
   | 'REVERSED'
-  | 'MANUAL_REQUIRED';
+  | 'MANUAL_REQUIRED'
+  | 'REJECTED';
 
 export interface OrganizerPayout {
   id: string;
@@ -40,8 +41,8 @@ export interface OrganizerPayout {
 
 export interface PendingSettlementSummary {
   organizerId: string;
-  periodKey: string;
-  nextPayoutAt: string;
+  periodKey?: string;
+  nextPayoutAt?: string;
   /** Number of unsettled confirmed bookings the organizer currently has */
   bookingsCount: number;
   /** Sum of totalAmountKes for those unsettled bookings */
@@ -49,6 +50,9 @@ export interface PendingSettlementSummary {
   feeRateBps: number;
   estimatedFeeKes: number;
   estimatedNetKes: number;
+  /** Optional aliases used by summary cards */
+  unsettledGrossKes?: number;
+  unsettledCount?: number;
 }
 
 export interface PlatformSetting {
@@ -57,21 +61,18 @@ export interface PlatformSetting {
   updatedAt: string;
 }
 
-export interface RunPayoutResult {
-  processed: number;
-  skipped: number;
-  failed: number;
-  periodKey?: string;
-  pendingReview?: number;
-  disabled?: boolean;
-  locked?: boolean;
-}
-
 export interface PayoutFilterParams {
   status?: PayoutStatus;
   organizerId?: string;
   skip?: number;
   take?: number;
+}
+
+export interface PayoutActionResult {
+  id: string;
+  status: PayoutStatus;
+  b2cConversationId?: string | null;
+  failureReason?: string | null;
 }
 
 export class PayoutsApiError extends Error {
@@ -195,6 +196,13 @@ export const payoutsApi = {
     return request<PendingSettlementSummary>('/payouts/me/summary');
   },
 
+  requestPayout(notes?: string): Promise<OrganizerPayout> {
+    return request<OrganizerPayout>('/payouts/requests', {
+      method: 'POST',
+      body: JSON.stringify(notes ? { notes } : {}),
+    });
+  },
+
   getPayoutDetail(id: string): Promise<OrganizerPayout> {
     return request<OrganizerPayout>(`/payouts/${encodeURIComponent(id)}`);
   },
@@ -223,8 +231,21 @@ export const payoutsApi = {
     return toArray<OrganizerPayout>(raw);
   },
 
-  runPayouts(): Promise<RunPayoutResult> {
-    return request<RunPayoutResult>('/admin/payouts/run', { method: 'POST' });
+  approveAndSendPayout(id: string): Promise<PayoutActionResult> {
+    return request<PayoutActionResult>(
+      `/payouts/${encodeURIComponent(id)}/approve-and-send`,
+      { method: 'POST' },
+    );
+  },
+
+  rejectPayout(id: string, reason?: string): Promise<PayoutActionResult> {
+    return request<PayoutActionResult>(
+      `/payouts/${encodeURIComponent(id)}/reject`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason?.trim() || undefined }),
+      },
+    );
   },
 
   retryPayout(id: string): Promise<{ id: string; status: PayoutStatus }> {
