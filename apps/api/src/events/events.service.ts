@@ -1,9 +1,7 @@
-import { Injectable, NotFoundException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventFilterDto } from './dto/event-filter.dto';
-
-const COMPLETION_SWEEP_COOLDOWN_MS = 30_000;
 
 export function normalizeCoordinate(value: unknown): number | null {
   if (value === undefined || value === null || value === '') return null;
@@ -56,43 +54,15 @@ export function buildDirectionsUrl(params: {
 
 @Injectable()
 export class EventsService {
-  private readonly logger = new Logger(EventsService.name);
-  private lastCompletionSweepAt = 0;
-
   constructor(private readonly prisma: PrismaService) {}
-
-  private async markExpiredEventsCompleted(): Promise<void> {
-    const nowMs = Date.now();
-    if (nowMs - this.lastCompletionSweepAt < COMPLETION_SWEEP_COOLDOWN_MS) {
-      return;
-    }
-    this.lastCompletionSweepAt = nowMs;
-
-    try {
-      await this.prisma.event.updateMany({
-        where: {
-          status: { in: ['LIVE', 'ONGOING'] },
-          endsAt: { lt: new Date(nowMs) },
-        },
-        data: { status: 'COMPLETED' },
-      });
-    } catch (err) {
-      this.logger.warn(
-        `Failed marking expired events completed: ${(err as Error).message}`,
-      );
-    }
-  }
 
   /** Public: list live events with filters */
   async findLive(filter: EventFilterDto) {
     const limit = Math.min(Math.max(filter.limit ?? 20, 1), 100);
     const offset = Math.max(filter.offset ?? 0, 0);
 
-    await this.markExpiredEventsCompleted();
-
     const where: Prisma.EventWhereInput = {
       status: { in: ['LIVE', 'ONGOING'] },
-      // Block events from suspended or deleted organizers
       organizer: {
         user: {
           status: 'ACTIVE',
@@ -105,8 +75,8 @@ export class EventsService {
       if (q) {
         where.OR = [
           { title: { contains: q, mode: 'insensitive' } },
-          { description: { contains: q, mode: 'insensitive' } },
           { venueName: { contains: q, mode: 'insensitive' } },
+          { county: { contains: q, mode: 'insensitive' } },
         ];
       }
     }
@@ -116,7 +86,7 @@ export class EventsService {
       where.isFeatured = filter.featured;
     }
 
-    const [total, rawItems] = await this.prisma.$transaction([
+    const [total, rawItems] = await Promise.all([
       this.prisma.event.count({ where }),
       this.prisma.event.findMany({
         where,
@@ -177,6 +147,21 @@ export class EventsService {
     const items = rawItems.map((item) => {
       const latitude = normalizeCoordinate(item.latitude);
       const longitude = normalizeCoordinate(item.longitude);
+
+      let minPriceKes: number | null = null;
+      let availableTickets = 0;
+
+      for (const tier of item.ticketTiers) {
+        if (minPriceKes === null || tier.priceKes < minPriceKes) {
+          minPriceKes = tier.priceKes;
+        }
+        const remaining = Math.max(
+          0,
+          tier.quantityTotal - tier.quantitySold - tier.quantityReserved,
+        );
+        availableTickets += remaining;
+      }
+
       return {
         ...item,
         latitude,
@@ -190,6 +175,8 @@ export class EventsService {
           address: item.address,
           county: item.county,
         }),
+        minPriceKes,
+        availableTickets,
       };
     });
 
@@ -201,7 +188,7 @@ export class EventsService {
     const event = await this.prisma.event.findFirst({
       where: {
         slug,
-        // Block direct links to suspended organizers' events
+        status: { in: ['LIVE', 'ONGOING', 'COMPLETED'] },
         organizer: {
           user: {
             status: 'ACTIVE',
@@ -272,9 +259,6 @@ export class EventsService {
     });
 
     if (!event) throw new NotFoundException('Event not found');
-    if (!['LIVE', 'ONGOING', 'COMPLETED'].includes(event.status)) {
-      throw new NotFoundException('Event not found');
-    }
 
     const latitude = normalizeCoordinate(event.latitude);
     const longitude = normalizeCoordinate(event.longitude);

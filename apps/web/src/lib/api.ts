@@ -1,18 +1,15 @@
 /**
  * ShereheConnect — API Client
- * Centralized HTTP client with automatic token refresh on 401.
+ * Centralized HTTP client with single-flight token refresh on 401.
  */
 
 import {
-  getToken,
+  getApiBaseUrl,
   isTokenExpired,
   refreshAccessToken,
   clearAuth,
   getRefreshToken,
 } from './auth';
-
-const API_URL =
-  process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
 
 export interface ApiError {
   message: string;
@@ -29,17 +26,28 @@ export class ApiException extends Error {
   }
 }
 
-/* ============================================
-   CORE REQUEST — with 401 refresh + retry
-   ============================================ */
+export interface RequestOptions extends RequestInit {
+  /** Skip automatic redirect on 401 (useful for background polls like NotificationBell). */
+  skipAuthRedirect?: boolean;
+}
+
+function formatErrorMessage(data: unknown, fallback: string): string {
+  if (typeof data === 'object' && data !== null) {
+    const record = data as { message?: string | string[]; error?: string };
+    if (Array.isArray(record.message)) return record.message.join(', ');
+    if (typeof record.message === 'string' && record.message) return record.message;
+    if (typeof record.error === 'string' && record.error) return record.error;
+  }
+  return fallback;
+}
 
 async function request<T>(
   path: string,
-  options: RequestInit = {},
+  options: RequestOptions = {},
   token?: string | null,
   isRetry = false,
 ): Promise<T> {
-  // Proactively refresh if the token is about to expire
+  const { skipAuthRedirect = false, ...fetchOptions } = options;
   let effectiveToken = token ?? null;
 
   if (
@@ -53,8 +61,8 @@ async function request<T>(
   }
 
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(options.headers as Record<string, string>),
+    ...(fetchOptions.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    ...(fetchOptions.headers as Record<string, string> | undefined),
   };
 
   if (effectiveToken) {
@@ -63,58 +71,44 @@ async function request<T>(
 
   let response: Response;
   try {
-    response = await fetch(`${API_URL}${path}`, {
-      ...options,
+    response = await fetch(`${getApiBaseUrl()}${path}`, {
+      ...fetchOptions,
       headers,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
     throw new ApiException(
-      err?.message ?? 'Network error — please check your connection.',
+      err instanceof Error ? err.message : 'Network error — please check your connection.',
       0,
     );
   }
 
-  // ============================================
-  // Handle 401 — try to refresh, then retry ONCE
-  // ============================================
   if (response.status === 401 && !isRetry && getRefreshToken()) {
     const fresh = await refreshAccessToken();
     if (fresh) {
       return request<T>(path, options, fresh, true);
     }
-    // Refresh failed → clean logout
-    handleSessionExpired();
-    throw new ApiException(
-      'Your session expired. Please log in again.',
-      401,
-    );
-  }
-
-  // If we still got a 401 on a protected route with no refresh available
-  if (response.status === 401 && !isRetry) {
-    // Do NOT auto-logout for public endpoints — just throw
-    // If token was provided, that means it was a protected call
-    if (token) {
-      handleSessionExpired();
-    }
-    const data = await response.json().catch(() => ({}));
-    const message =
-      data?.message ?? data?.error ?? 'Unauthorized';
-    throw new ApiException(
-      Array.isArray(message) ? message.join(', ') : message,
-      401,
-    );
+    handleSessionExpired(skipAuthRedirect);
+    throw new ApiException('Your session expired. Please log in again.', 401);
   }
 
   const data = await response.json().catch(() => ({}));
 
-  if (!response.ok) {
-    const message =
-      data.message ||
-      data.error ||
-      `Request failed with status ${response.status}`;
+  if (response.status === 401) {
+    if (token) {
+      handleSessionExpired(skipAuthRedirect);
+    }
     throw new ApiException(
-      Array.isArray(message) ? message.join(', ') : message,
+      formatErrorMessage(data, 'Unauthorized'),
+      401,
+    );
+  }
+
+  if (!response.ok) {
+    throw new ApiException(
+      formatErrorMessage(data, `Request failed with status ${response.status}`),
       response.status,
     );
   }
@@ -122,43 +116,61 @@ async function request<T>(
   return data as T;
 }
 
-function handleSessionExpired() {
+function handleSessionExpired(skipRedirect: boolean) {
   if (typeof window === 'undefined') return;
   clearAuth();
-  // Broadcast event so Navbar and others can react immediately
   window.dispatchEvent(new Event('sherehe:auth-expired'));
 
-  // Redirect to login with a return path and an expired flag
+  if (skipRedirect) return;
   const path = window.location.pathname;
   if (!path.startsWith('/login') && !path.startsWith('/register')) {
     window.location.href = `/login?expired=1&next=${encodeURIComponent(path)}`;
   }
 }
 
-/* ============================================
-   PUBLIC api object (unchanged API surface)
-   ============================================ */
-
 export const api = {
-  get: <T>(path: string, token?: string | null) =>
-    request<T>(path, { method: 'GET' }, token),
+  get: <T>(path: string, token?: string | null, options?: RequestOptions) =>
+    request<T>(path, { ...options, method: 'GET' }, token),
 
-  post: <T>(path: string, body: unknown, token?: string | null) =>
-    request<T>(path, { method: 'POST', body: JSON.stringify(body) }, token),
+  post: <T>(
+    path: string,
+    body: unknown,
+    token?: string | null,
+    options?: RequestOptions,
+  ) =>
+    request<T>(
+      path,
+      { ...options, method: 'POST', body: JSON.stringify(body) },
+      token,
+    ),
 
-  patch: <T>(path: string, body: unknown, token?: string | null) =>
-    request<T>(path, { method: 'PATCH', body: JSON.stringify(body) }, token),
+  patch: <T>(
+    path: string,
+    body: unknown,
+    token?: string | null,
+    options?: RequestOptions,
+  ) =>
+    request<T>(
+      path,
+      { ...options, method: 'PATCH', body: JSON.stringify(body) },
+      token,
+    ),
 
-  put: <T>(path: string, body: unknown, token?: string | null) =>
-    request<T>(path, { method: 'PUT', body: JSON.stringify(body) }, token),
+  put: <T>(
+    path: string,
+    body: unknown,
+    token?: string | null,
+    options?: RequestOptions,
+  ) =>
+    request<T>(
+      path,
+      { ...options, method: 'PUT', body: JSON.stringify(body) },
+      token,
+    ),
 
-  delete: <T>(path: string, token?: string | null) =>
-    request<T>(path, { method: 'DELETE' }, token),
+  delete: <T>(path: string, token?: string | null, options?: RequestOptions) =>
+    request<T>(path, { ...options, method: 'DELETE' }, token),
 };
-
-/* ============================================
-   AUTH API
-   ============================================ */
 
 export interface AuthUserResponse {
   id: string;
@@ -203,10 +215,6 @@ export const authApi = {
     ),
 };
 
-/* ============================================
-   EXTENDED AUTH API
-   ============================================ */
-
 export const extendedAuthApi = {
   verifyEmail: (token: string) =>
     api.post<{ message: string }>('/auth/verify-email', { token }),
@@ -232,10 +240,6 @@ export const extendedAuthApi = {
     ),
 };
 
-/* ============================================
-   OTP API
-   ============================================ */
-
 export const otpApi = {
   verifyOtp: (email: string, otp: string) =>
     api.post<{
@@ -250,10 +254,6 @@ export const otpApi = {
       { email },
     ),
 };
-
-/* ============================================
-   PROFILE API
-   ============================================ */
 
 export const profileApi = {
   update: (

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Bell, CheckCircle2, Ticket, ShieldAlert } from 'lucide-react';
 import { api } from '@/lib/api';
 import { getToken, getUser } from '@/lib/auth';
@@ -14,7 +14,7 @@ interface Notification {
   type: string;
   readAt: string | null;
   createdAt: string;
-  metadata?: { eventId?: string, organizerId?: string };
+  metadata?: { eventId?: string; organizerId?: string };
 }
 
 export function NotificationBell() {
@@ -22,53 +22,77 @@ export function NotificationBell() {
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
-  
+  const inFlightRef = useRef(false);
+  const backoffUntilRef = useRef(0);
+  const mountedRef = useRef(true);
+
   const user = getUser();
   const role = user?.role;
 
-  const loadNotifications = async () => {
+  const loadNotifications = useCallback(async () => {
     const token = getToken();
     if (!token) return;
-    
+    if (inFlightRef.current) return;
+    if (Date.now() < backoffUntilRef.current) return;
+
+    inFlightRef.current = true;
     setLoading(true);
     try {
       const res = await api.get<Notification[]>('/notifications', token);
-      setNotifications(res);
+      if (!mountedRef.current) return;
+      backoffUntilRef.current = 0;
+      setNotifications(Array.isArray(res) ? res : []);
     } catch (err: unknown) {
-      if (typeof err === 'object' && err !== null && 'statusCode' in err) {
-        const statusCode = (err as { statusCode?: number }).statusCode;
-        if (statusCode !== 401) {
-          console.error(
-            '🔔 Failed to fetch notifications:',
-            err instanceof Error ? err.message : 'Unknown notification error',
-          );
-        }
-      } else {
-        console.error(
-          '🔔 Failed to fetch notifications:',
-          err instanceof Error ? err.message : 'Unknown notification error',
-        );
+      if (!mountedRef.current) return;
+
+      const statusCode =
+        typeof err === 'object' && err !== null && 'statusCode' in err
+          ? (err as { statusCode?: number }).statusCode
+          : undefined;
+
+      if (statusCode === 401 || statusCode === 403) {
+        setNotifications([]);
+        return;
       }
+
+      const message =
+        err instanceof Error ? err.message : 'Unknown notification error';
+
+      // Back off 30s on network drops / CORS / unreachable route to stop console spam
+      if (statusCode === undefined || message === 'Failed to fetch') {
+        backoffUntilRef.current = Date.now() + 30_000;
+        return;
+      }
+
+      console.error('🔔 Failed to fetch notifications:', message);
     } finally {
-      setLoading(false);
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     loadNotifications();
-    const interval = setInterval(loadNotifications, 30000);
+    const interval = setInterval(loadNotifications, 30_000);
 
     const handleClickOutside = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+      if (
+        dropdownRef.current &&
+        !dropdownRef.current.contains(e.target as Node)
+      ) {
         setIsOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => {
+      mountedRef.current = false;
       clearInterval(interval);
       document.removeEventListener('mousedown', handleClickOutside);
     };
-  }, []);
+  }, [loadNotifications]);
 
   const markAsRead = async (id: string) => {
     const token = getToken();
@@ -76,7 +100,9 @@ export function NotificationBell() {
     try {
       await api.patch(`/notifications/${id}/read`, {}, token);
       setNotifications((prev) =>
-        prev.map((n) => (n.id === id ? { ...n, readAt: new Date().toISOString() } : n))
+        prev.map((n) =>
+          n.id === id ? { ...n, readAt: new Date().toISOString() } : n
+        )
       );
     } catch (err) {
       console.error(err);
@@ -88,7 +114,9 @@ export function NotificationBell() {
     if (!token) return;
     try {
       await api.patch('/notifications/read-all', {}, token);
-      setNotifications((prev) => prev.map((n) => ({ ...n, readAt: new Date().toISOString() })));
+      setNotifications((prev) =>
+        prev.map((n) => ({ ...n, readAt: new Date().toISOString() }))
+      );
     } catch (err) {
       console.error(err);
     }
@@ -97,8 +125,10 @@ export function NotificationBell() {
   const unreadCount = notifications.filter((n) => !n.readAt).length;
 
   const getIcon = (type: string) => {
-    if (type.includes('KYC')) return <ShieldAlert className="w-4 h-4 text-amber-500" />;
-    if (type.includes('EVENT')) return <Ticket className="w-4 h-4 text-blue-500" />;
+    if (type.includes('KYC'))
+      return <ShieldAlert className="w-4 h-4 text-amber-500" />;
+    if (type.includes('EVENT'))
+      return <Ticket className="w-4 h-4 text-blue-500" />;
     return <CheckCircle2 className="w-4 h-4 text-emerald-500" />;
   };
 
@@ -138,15 +168,21 @@ export function NotificationBell() {
               Notifications
             </h4>
             {unreadCount > 0 && (
-              <button onClick={markAllAsRead} className="text-xs text-gold hover:underline">
+              <button
+                onClick={markAllAsRead}
+                className="text-xs text-gold hover:underline"
+              >
                 Mark all read
               </button>
             )}
           </div>
-          
+
           <div className="max-h-80 overflow-y-auto">
             {loading && notifications.length === 0 ? (
-              <div className="flex items-center justify-center gap-2 px-4 py-8 text-sm text-slate-400" role="status">
+              <div
+                className="flex items-center justify-center gap-2 px-4 py-8 text-sm text-slate-400"
+                role="status"
+              >
                 <Spinner size="sm" />
                 Checking notifications
               </div>
@@ -170,14 +206,24 @@ export function NotificationBell() {
                   <div className="flex gap-3">
                     <div className="shrink-0 mt-0.5">{getIcon(n.type)}</div>
                     <div className="min-w-0">
-                      <p className={`text-sm ${!n.readAt ? 'font-bold text-slate-900 dark:text-white' : 'font-medium text-slate-700 dark:text-slate-300'}`}>
+                      <p
+                        className={`text-sm ${
+                          !n.readAt
+                            ? 'font-bold text-slate-900 dark:text-white'
+                            : 'font-medium text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
                         {n.title}
                       </p>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2">
                         {n.message}
                       </p>
                       <p className="text-[0.65rem] text-slate-400 mt-1">
-                        {new Date(n.createdAt).toLocaleDateString()} at {new Date(n.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        {new Date(n.createdAt).toLocaleDateString()} at{' '}
+                        {new Date(n.createdAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
                       </p>
                     </div>
                   </div>

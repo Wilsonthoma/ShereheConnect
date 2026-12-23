@@ -169,8 +169,6 @@ model User {
   organizerKycReviews OrganizerProfile[] @relation("KycReviewer")
   loginSessions       LoginSession[]
 
-  @@index([email])
-  @@index([phone])
   @@index([role])
   @@index([status])
   @@index([emailVerificationToken])
@@ -186,7 +184,6 @@ model OrganizerProfile {
   userId       String @unique @map("user_id") @db.Uuid
   businessName String @map("business_name") @db.VarChar(200)
 
-  // ── Rich organizer profile fields ──
   bio     String? @db.Text
   logoUrl String? @map("logo_url") @db.Text
   phone   String? @db.VarChar(20)
@@ -212,7 +209,6 @@ model OrganizerProfile {
   subscriptions  Subscription[]
   events         Event[]
 
-  @@index([userId])
   @@index([kycStatus])
   @@map("organizer_profiles")
 }
@@ -254,7 +250,6 @@ model Subscription {
   plan      SubscriptionPlan @relation(fields: [planId], references: [id])
   payments  Payment[]
 
-  @@index([organizerId])
   @@index([organizerId, status])
   @@index([status])
   @@index([currentPeriodEnd])
@@ -279,8 +274,6 @@ model PaymentMethod {
 
   organizer OrganizerProfile @relation(fields: [organizerId], references: [id], onDelete: Cascade)
 
-  @@index([organizerId])
-  @@index([organizerId, isActive])
   @@index([organizerId, isActive, isDefault])
   @@map("payment_methods")
 }
@@ -340,9 +333,9 @@ model Event {
   bookings    Booking[]
 
   @@index([organizerId])
-  @@index([status])
   @@index([status, startsAt])
   @@index([status, isFeatured, startsAt])
+  @@index([status, county, startsAt])
   @@index([startsAt])
   @@index([county])
   @@index([latitude, longitude])
@@ -390,8 +383,6 @@ model TicketTier {
   event    Event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
   bookings Booking[]
 
-  @@index([eventId])
-  @@index([eventId, isActive])
   @@index([eventId, isActive, sortOrder])
   @@index([eventId, isGroupSubgroup])
   @@map("ticket_tiers")
@@ -423,15 +414,10 @@ model Booking {
   payments   Payment[]
   eTickets   ETicket[]
 
-  @@index([bookingReference])
-  @@index([attendeeId])
   @@index([attendeeId, createdAt])
-  @@index([attendeeId, eventId])
   @@index([attendeeId, eventId, status])
   @@index([eventId])
-  @@index([status])
   @@index([status, expiresAt])
-  @@index([expiresAt])
   @@index([ticketTierId])
   @@map("bookings")
 }
@@ -462,7 +448,6 @@ model Payment {
 
   @@index([bookingId])
   @@index([subscriptionId])
-  @@index([mpesaReceipt])
   @@index([billReference])
   @@index([status])
   @@index([paymentType])
@@ -494,7 +479,6 @@ model ETicket {
   scanner User?   @relation("TicketScanner", fields: [scannedBy], references: [id])
 
   @@index([bookingId])
-  @@index([ticketCode])
   @@index([status])
   @@map("e_tickets")
 }
@@ -517,8 +501,7 @@ model Notification {
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([userId])
-  @@index([userId, readAt])
+  @@index([userId, readAt, createdAt(sort: Desc)])
   @@index([status])
   @@map("notifications")
 }
@@ -561,7 +544,6 @@ model LoginSession {
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([userId])
   @@index([userId, isActive])
   @@index([createdAt])
   @@map("login_sessions")
