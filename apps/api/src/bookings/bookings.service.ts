@@ -9,6 +9,9 @@ import {
   BookingStatus,
   EventStatus,
   GroupPricingMode,
+  PaymentMethodApi,
+  PaymentStatus,
+  PaymentType,
   Prisma,
   TicketStatus,
 } from '@prisma/client';
@@ -23,6 +26,52 @@ import { CheckInTicketDto } from './dto/check-in-ticket.dto';
 const HOLD_MINUTES = 5;
 const EXPIRY_SWEEP_COOLDOWN_MS = 5000;
 
+const BOOKING_EVENT_SUMMARY_SELECT = {
+  id: true,
+  title: true,
+  slug: true,
+  venueName: true,
+  county: true,
+  startsAt: true,
+  endsAt: true,
+  coverImageUrl: true,
+} as const;
+
+const BOOKING_TIER_SELECT = {
+  id: true,
+  name: true,
+  priceKes: true,
+  isGroupSubgroup: true,
+  groupCategory: true,
+  occupantsPerUnit: true,
+  pricingMode: true,
+} as const;
+
+const ATTENDEE_SELECT = {
+  id: true,
+  fullName: true,
+  email: true,
+  phone: true,
+} as const;
+
+const TICKET_SELECT = {
+  id: true,
+  bookingId: true,
+  ticketIndex: true,
+  ticketCode: true,
+  qrToken: true,
+  guestName: true,
+  guestPhone: true,
+  status: true,
+  issuedAt: true,
+  scannedAt: true,
+} as const;
+
+type BookingSeatSource = {
+  quantity: number;
+  occupantsCount?: number | null;
+};
+
 @Injectable()
 export class BookingsService {
   private lastGlobalSweepAt = 0;
@@ -33,14 +82,10 @@ export class BookingsService {
   ) {}
 
   private generateReference(prefix: string): string {
-    const code = randomBytes(4).toString('hex').toUpperCase();
-    return `${prefix}-${code}`;
+    return `${prefix}-${randomBytes(4).toString('hex').toUpperCase()}`;
   }
 
-  private getSeatsForBooking(booking: {
-    quantity: number;
-    occupantsCount?: number | null;
-  }): number {
+  private getSeatsForBooking(booking: BookingSeatSource): number {
     return booking.occupantsCount && booking.occupantsCount > 0
       ? booking.occupantsCount
       : booking.quantity;
@@ -61,17 +106,14 @@ export class BookingsService {
     phones: string[];
   } {
     const cleaned = smsText.replace(/\s+/g, ' ').trim();
-
     const codeMatch =
       cleaned.match(/\b([A-Z0-9]{10})\b(?=\s+Confirmed)/i) ??
       cleaned.match(
         /\b(?:M-?Pesa\s+(?:receipt|code|ref)[:\s-]*)?([A-Z0-9]{10})\b/i,
       );
-
     const amountMatch = cleaned.match(
       /\b(?:Ksh|KES)\s*([\d,]+(?:\.\d{1,2})?)/i,
     );
-
     const rawPhones = cleaned.match(/(?:\+?254|0)[17]\d{8}/g) ?? [];
     const phones = Array.from(
       new Set(
@@ -80,7 +122,6 @@ export class BookingsService {
           .filter((p): p is string => Boolean(p)),
       ),
     );
-
     const parsedAmount = amountMatch
       ? Number.parseFloat(amountMatch[1].replace(/,/g, ''))
       : null;
@@ -93,6 +134,49 @@ export class BookingsService {
           : null,
       phones,
     };
+  }
+
+  private async releaseReservation(
+    tx: Prisma.TransactionClient,
+    ticketTierId: string,
+    seats: number,
+  ): Promise<void> {
+    if (seats <= 0) return;
+    await tx.$executeRaw`
+      UPDATE ticket_tiers
+      SET quantity_reserved = GREATEST(0, quantity_reserved - ${seats}),
+          version = version + 1,
+          updated_at = NOW()
+      WHERE id = ${ticketTierId}::uuid
+    `;
+  }
+
+  private async confirmReservationToSold(
+    tx: Prisma.TransactionClient,
+    ticketTierId: string,
+    seats: number,
+    wasReserved: boolean,
+  ): Promise<void> {
+    if (seats <= 0) return;
+    if (wasReserved) {
+      await tx.$executeRaw`
+        UPDATE ticket_tiers
+        SET quantity_reserved = GREATEST(0, quantity_reserved - ${seats}),
+            quantity_sold = quantity_sold + ${seats},
+            version = version + 1,
+            updated_at = NOW()
+        WHERE id = ${ticketTierId}::uuid
+      `;
+      return;
+    }
+
+    await tx.ticketTier.update({
+      where: { id: ticketTierId },
+      data: {
+        quantitySold: { increment: seats },
+        version: { increment: 1 },
+      },
+    });
   }
 
   private async issueTicketsForBooking(
@@ -125,18 +209,7 @@ export class BookingsService {
 
     return tx.eTicket.findMany({
       where: { bookingId: booking.id },
-      select: {
-        id: true,
-        bookingId: true,
-        ticketIndex: true,
-        ticketCode: true,
-        qrToken: true,
-        guestName: true,
-        guestPhone: true,
-        status: true,
-        issuedAt: true,
-        scannedAt: true,
-      },
+      select: TICKET_SELECT,
       orderBy: { ticketIndex: 'asc' },
     });
   }
@@ -157,8 +230,48 @@ export class BookingsService {
         metadata: payload.metadata ?? {},
       });
     } catch {
-      // Do not fail booking state transitions if notification delivery fails
+      // Notification failures must not roll back booking transitions
     }
+  }
+
+  private async expireBookingsInTx(
+    tx: Prisma.TransactionClient,
+    bookings: Array<{
+      id: string;
+      ticketTierId: string;
+      quantity: number;
+      occupantsCount: number;
+    }>,
+  ): Promise<void> {
+    if (bookings.length === 0) return;
+
+    const ids = bookings.map((b) => b.id);
+    const updated = await tx.booking.updateMany({
+      where: {
+        id: { in: ids },
+        status: BookingStatus.PENDING,
+      },
+      data: {
+        status: BookingStatus.EXPIRED,
+        cancellationReason: `${HOLD_MINUTES}-minute reservation hold expired`,
+      },
+    });
+    if (updated.count === 0) return;
+
+    const seatsByTier = new Map<string, number>();
+    for (const booking of bookings) {
+      const seats = this.getSeatsForBooking(booking);
+      seatsByTier.set(
+        booking.ticketTierId,
+        (seatsByTier.get(booking.ticketTierId) ?? 0) + seats,
+      );
+    }
+
+    await Promise.all(
+      Array.from(seatsByTier.entries()).map(([tierId, seats]) =>
+        this.releaseReservation(tx, tierId, seats),
+      ),
+    );
   }
 
   private async expireSingleBookingIfDue(bookingId: string): Promise<void> {
@@ -177,29 +290,8 @@ export class BookingsService {
           occupantsCount: true,
         },
       });
-
       if (!booking) return;
-
-      const updated = await tx.booking.updateMany({
-        where: {
-          id: booking.id,
-          status: BookingStatus.PENDING,
-        },
-        data: {
-          status: BookingStatus.EXPIRED,
-          cancellationReason: '5-minute reservation hold expired',
-        },
-      });
-
-      if (updated.count > 0) {
-        const seatsToRelease = this.getSeatsForBooking(booking);
-        await tx.ticketTier.update({
-          where: { id: booking.ticketTierId },
-          data: {
-            quantityReserved: { decrement: seatsToRelease },
-          },
-        });
-      }
+      await this.expireBookingsInTx(tx, [booking]);
     });
   }
 
@@ -215,17 +307,14 @@ export class BookingsService {
     const nowMs = Date.now();
 
     if (!isScoped && !filter?.force) {
-      if (nowMs - this.lastGlobalSweepAt < EXPIRY_SWEEP_COOLDOWN_MS) {
-        return;
-      }
+      if (nowMs - this.lastGlobalSweepAt < EXPIRY_SWEEP_COOLDOWN_MS) return;
       this.lastGlobalSweepAt = nowMs;
     }
 
-    const now = new Date(nowMs);
     const expiredBookings = await this.prisma.booking.findMany({
       where: {
         status: BookingStatus.PENDING,
-        expiresAt: { lte: now },
+        expiresAt: { lte: new Date(nowMs) },
         ...(filter?.eventId ? { eventId: filter.eventId } : {}),
         ...(filter?.ticketTierId ? { ticketTierId: filter.ticketTierId } : {}),
         ...(filter?.attendeeId ? { attendeeId: filter.attendeeId } : {}),
@@ -237,43 +326,10 @@ export class BookingsService {
         occupantsCount: true,
       },
     });
-
     if (expiredBookings.length === 0) return;
 
-    const seatsByTier = new Map<string, number>();
-    const expiredIds: string[] = [];
-
-    for (const b of expiredBookings) {
-      expiredIds.push(b.id);
-      const seats = this.getSeatsForBooking(b);
-      seatsByTier.set(
-        b.ticketTierId,
-        (seatsByTier.get(b.ticketTierId) ?? 0) + seats,
-      );
-    }
-
     await this.prisma.$transaction(async (tx) => {
-      await tx.booking.updateMany({
-        where: {
-          id: { in: expiredIds },
-          status: BookingStatus.PENDING,
-        },
-        data: {
-          status: BookingStatus.EXPIRED,
-          cancellationReason: '5-minute reservation hold expired',
-        },
-      });
-
-      await Promise.all(
-        Array.from(seatsByTier.entries()).map(([ticketTierId, seats]) =>
-          tx.ticketTier.update({
-            where: { id: ticketTierId },
-            data: {
-              quantityReserved: { decrement: seats },
-            },
-          }),
-        ),
-      );
+      await this.expireBookingsInTx(tx, expiredBookings);
     });
   }
 
@@ -287,109 +343,109 @@ export class BookingsService {
     const expiresAt = new Date(now.getTime() + HOLD_MINUTES * 60 * 1000);
 
     const booking = await this.prisma.$transaction(async (tx) => {
-      const [event, tier] = await Promise.all([
-        tx.event.findUnique({
-          where: { id: dto.eventId },
-          select: {
-            id: true,
-            title: true,
-            status: true,
-            endsAt: true,
-            maxAttendees: true,
-            totalTicketsAvailable: true,
-            allowGroupBookings: true,
-            organizer: { select: { id: true, businessName: true } },
-          },
-        }),
-        tx.ticketTier.findUnique({
-          where: { id: dto.ticketTierId },
-          select: {
-            id: true,
-            eventId: true,
-            name: true,
-            priceKes: true,
-            quantityTotal: true,
-            quantitySold: true,
-            quantityReserved: true,
-            isGroupSubgroup: true,
-            groupCategory: true,
-            occupantsPerUnit: true,
-            pricingMode: true,
-            salesStartAt: true,
-            salesEndAt: true,
-            isActive: true,
-            version: true,
-          },
-        }),
-      ]);
-
+      const event = await tx.event.findUnique({
+        where: { id: dto.eventId },
+        select: {
+          id: true,
+          title: true,
+          status: true,
+          endsAt: true,
+          maxAttendees: true,
+          totalTicketsAvailable: true,
+          allowGroupBookings: true,
+        },
+      });
       if (!event) throw new NotFoundException('Event not found');
 
-      const bookableStatuses: EventStatus[] = [
-        EventStatus.APPROVED,
-        EventStatus.LIVE,
-      ];
-      if (!bookableStatuses.includes(event.status)) {
+      if (
+        event.status !== EventStatus.APPROVED &&
+        event.status !== EventStatus.LIVE
+      ) {
         throw new BadRequestException(
           `Event is not open for bookings (current status: ${event.status})`,
         );
       }
-
       if (event.endsAt <= now) {
         throw new BadRequestException('This event has already ended');
       }
 
-      if (!tier || tier.eventId !== event.id) {
+      const [lockedTier] = await tx.$queryRaw<
+        Array<{
+          id: string;
+          event_id: string;
+          name: string;
+          price_kes: number;
+          quantity_total: number;
+          quantity_sold: number;
+          quantity_reserved: number;
+          is_group_subgroup: boolean;
+          occupants_per_unit: number;
+          pricing_mode: GroupPricingMode;
+          sales_start_at: Date | null;
+          sales_end_at: Date | null;
+          is_active: boolean;
+          version: number;
+        }>
+      >`
+        SELECT
+          id, event_id, name, price_kes, quantity_total, quantity_sold,
+          quantity_reserved, is_group_subgroup, occupants_per_unit, pricing_mode,
+          sales_start_at, sales_end_at, is_active, version
+        FROM ticket_tiers
+        WHERE id = ${dto.ticketTierId}::uuid
+          AND event_id = ${event.id}::uuid
+        FOR UPDATE
+      `;
+
+      if (!lockedTier) {
         throw new NotFoundException(
           'Ticket tier not found for the specified event',
         );
       }
-
-      if (!tier.isActive) {
+      if (!lockedTier.is_active) {
         throw new BadRequestException('This ticket tier is currently inactive');
       }
-
-      if (tier.isGroupSubgroup && !event.allowGroupBookings) {
+      if (lockedTier.is_group_subgroup && !event.allowGroupBookings) {
         throw new BadRequestException(
           'Group bookings are not enabled for this event',
         );
       }
-
-      if (tier.salesStartAt && now < tier.salesStartAt) {
+      if (lockedTier.sales_start_at && now < lockedTier.sales_start_at) {
         throw new BadRequestException('Ticket sales have not started yet');
       }
-
-      if (tier.salesEndAt && now > tier.salesEndAt) {
+      if (lockedTier.sales_end_at && now > lockedTier.sales_end_at) {
         throw new BadRequestException('Ticket sales for this tier have ended');
       }
 
-      const occupantsPerUnit = tier.isGroupSubgroup
-        ? Math.max(1, tier.occupantsPerUnit)
+      const occupantsPerUnit = lockedTier.is_group_subgroup
+        ? Math.max(1, lockedTier.occupants_per_unit)
         : 1;
       const seatsRequested = dto.quantity * occupantsPerUnit;
 
       const availableForTier =
-        tier.quantityTotal - tier.quantitySold - tier.quantityReserved;
+        lockedTier.quantity_total -
+        lockedTier.quantity_sold -
+        lockedTier.quantity_reserved;
       if (seatsRequested > availableForTier) {
         throw new BadRequestException(
-          `Only ${Math.max(0, availableForTier)} ticket(s) remaining in ${tier.name} (${seatsRequested} required)`,
+          `Only ${Math.max(0, availableForTier)} ticket(s) remaining in ${lockedTier.name} (${seatsRequested} required)`,
         );
       }
 
       const eventCaps = [event.maxAttendees, event.totalTicketsAvailable].filter(
         (cap): cap is number => cap !== null && cap !== undefined,
       );
-      const effectiveEventCap =
-        eventCaps.length > 0 ? Math.min(...eventCaps) : null;
-
-      if (effectiveEventCap !== null) {
+      if (eventCaps.length > 0) {
+        await tx.$executeRaw`
+          SELECT id FROM events WHERE id = ${event.id}::uuid FOR UPDATE
+        `;
         const totals = await tx.ticketTier.aggregate({
           where: { eventId: event.id },
           _sum: { quantitySold: true, quantityReserved: true },
         });
-        const currentCommitted =
+        const committed =
           (totals._sum.quantitySold ?? 0) + (totals._sum.quantityReserved ?? 0);
-        if (currentCommitted + seatsRequested > effectiveEventCap) {
+        if (committed + seatsRequested > Math.min(...eventCaps)) {
           throw new BadRequestException(
             'Booking exceeds the total available tickets/capacity for this event',
           );
@@ -397,23 +453,22 @@ export class BookingsService {
       }
 
       const reservedTier = await tx.ticketTier.updateMany({
-        where: { id: tier.id, version: tier.version },
+        where: { id: lockedTier.id, version: lockedTier.version },
         data: {
           quantityReserved: { increment: seatsRequested },
           version: { increment: 1 },
         },
       });
-
       if (reservedTier.count === 0) {
         throw new ConflictException(
           'Ticket inventory changed concurrently. Please try again.',
         );
       }
 
-      const unitPriceKes = tier.priceKes;
+      const unitPriceKes = lockedTier.price_kes;
       const isBundleFixed =
-        tier.isGroupSubgroup &&
-        tier.pricingMode === GroupPricingMode.BUNDLE_FIXED;
+        lockedTier.is_group_subgroup &&
+        lockedTier.pricing_mode === GroupPricingMode.BUNDLE_FIXED;
       const totalAmountKes = isBundleFixed
         ? unitPriceKes * dto.quantity
         : unitPriceKes * seatsRequested;
@@ -424,7 +479,7 @@ export class BookingsService {
           bookingReference: this.generateReference('SHC'),
           attendeeId,
           eventId: event.id,
-          ticketTierId: tier.id,
+          ticketTierId: lockedTier.id,
           quantity: dto.quantity,
           occupantsCount: seatsRequested,
           unitPriceKes,
@@ -447,30 +502,9 @@ export class BookingsService {
           expiresAt: true,
           confirmedAt: true,
           createdAt: true,
-          event: {
-            select: {
-              id: true,
-              title: true,
-              slug: true,
-              venueName: true,
-              county: true,
-              startsAt: true,
-              endsAt: true,
-              coverImageUrl: true,
-            },
-          },
-          ticketTier: {
-            select: {
-              id: true,
-              name: true,
-              priceKes: true,
-              isGroupSubgroup: true,
-              groupCategory: true,
-              occupantsPerUnit: true,
-              pricingMode: true,
-            },
-          },
-          eTickets: { orderBy: { ticketIndex: 'asc' } },
+          event: { select: BOOKING_EVENT_SUMMARY_SELECT },
+          ticketTier: { select: BOOKING_TIER_SELECT },
+          eTickets: { select: TICKET_SELECT, orderBy: { ticketIndex: 'asc' } },
           payments: {
             select: {
               id: true,
@@ -485,13 +519,12 @@ export class BookingsService {
       });
 
       if (isFree) {
-        await tx.ticketTier.update({
-          where: { id: tier.id },
-          data: {
-            quantityReserved: { decrement: seatsRequested },
-            quantitySold: { increment: seatsRequested },
-          },
-        });
+        await this.confirmReservationToSold(
+          tx,
+          lockedTier.id,
+          seatsRequested,
+          true,
+        );
         const eTickets = await this.issueTicketsForBooking(tx, created, []);
         return { ...created, eTickets };
       }
@@ -499,20 +532,14 @@ export class BookingsService {
       return created;
     });
 
+    const isConfirmed = booking.status === BookingStatus.CONFIRMED;
     await this.notifySafely({
       userId: attendeeId,
-      type:
-        booking.status === BookingStatus.CONFIRMED
-          ? 'BOOKING_CONFIRMED'
-          : 'BOOKING_CREATED',
-      title:
-        booking.status === BookingStatus.CONFIRMED
-          ? 'Ticket Confirmed'
-          : 'Ticket Reservation Held',
-      message:
-        booking.status === BookingStatus.CONFIRMED
-          ? `Your free booking ${booking.bookingReference} (${booking.occupantsCount} ticket(s)) for ${booking.event.title} is confirmed.`
-          : `Booking ${booking.bookingReference} (${booking.occupantsCount} ticket(s) under ${booking.ticketTier.name}) is reserved for ${HOLD_MINUTES} minutes. Complete payment to confirm.`,
+      type: isConfirmed ? 'BOOKING_CONFIRMED' : 'BOOKING_CREATED',
+      title: isConfirmed ? 'Ticket Confirmed' : 'Ticket Reservation Held',
+      message: isConfirmed
+        ? `Your free booking ${booking.bookingReference} (${booking.occupantsCount} ticket(s)) for ${booking.event.title} is confirmed.`
+        : `Booking ${booking.bookingReference} (${booking.occupantsCount} ticket(s) under ${booking.ticketTier.name}) is reserved for ${HOLD_MINUTES} minutes. Complete payment to confirm.`,
       metadata: {
         bookingId: booking.id,
         bookingReference: booking.bookingReference,
@@ -528,6 +555,7 @@ export class BookingsService {
       attendeeId,
       ...(filter?.eventId ? { eventId: filter.eventId } : {}),
     });
+
     return this.prisma.booking.findMany({
       where: {
         attendeeId,
@@ -550,30 +578,8 @@ export class BookingsService {
         cancelledAt: true,
         cancellationReason: true,
         createdAt: true,
-        event: {
-          select: {
-            id: true,
-            title: true,
-            slug: true,
-            venueName: true,
-            address: true,
-            county: true,
-            startsAt: true,
-            endsAt: true,
-            coverImageUrl: true,
-          },
-        },
-        ticketTier: {
-          select: {
-            id: true,
-            name: true,
-            priceKes: true,
-            isGroupSubgroup: true,
-            groupCategory: true,
-            occupantsPerUnit: true,
-            pricingMode: true,
-          },
-        },
+        event: { select: { ...BOOKING_EVENT_SUMMARY_SELECT, address: true } },
+        ticketTier: { select: BOOKING_TIER_SELECT },
         payments: {
           select: {
             id: true,
@@ -586,20 +592,7 @@ export class BookingsService {
           },
           orderBy: { createdAt: 'desc' },
         },
-        eTickets: {
-          select: {
-            id: true,
-            ticketIndex: true,
-            ticketCode: true,
-            qrToken: true,
-            guestName: true,
-            guestPhone: true,
-            status: true,
-            issuedAt: true,
-            scannedAt: true,
-          },
-          orderBy: { ticketIndex: 'asc' },
-        },
+        eTickets: { select: TICKET_SELECT, orderBy: { ticketIndex: 'asc' } },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -607,6 +600,7 @@ export class BookingsService {
 
   async getBookingById(bookingId: string, userId: string, userRole?: string) {
     await this.expireSingleBookingIfDue(bookingId);
+
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
       select: {
@@ -625,18 +619,11 @@ export class BookingsService {
         cancelledAt: true,
         cancellationReason: true,
         createdAt: true,
-        attendee: { select: { id: true, fullName: true, email: true, phone: true } },
+        attendee: { select: ATTENDEE_SELECT },
         event: {
           select: {
-            id: true,
-            title: true,
-            slug: true,
-            venueName: true,
+            ...BOOKING_EVENT_SUMMARY_SELECT,
             address: true,
-            county: true,
-            startsAt: true,
-            endsAt: true,
-            coverImageUrl: true,
             organizer: {
               select: {
                 id: true,
@@ -659,17 +646,7 @@ export class BookingsService {
             },
           },
         },
-        ticketTier: {
-          select: {
-            id: true,
-            name: true,
-            priceKes: true,
-            isGroupSubgroup: true,
-            groupCategory: true,
-            occupantsPerUnit: true,
-            pricingMode: true,
-          },
-        },
+        ticketTier: { select: BOOKING_TIER_SELECT },
         payments: {
           select: {
             id: true,
@@ -682,35 +659,28 @@ export class BookingsService {
           },
           orderBy: { createdAt: 'desc' },
         },
-        eTickets: {
-          select: {
-            id: true,
-            ticketIndex: true,
-            ticketCode: true,
-            qrToken: true,
-            status: true,
-            issuedAt: true,
-            scannedAt: true,
-          },
-          orderBy: { ticketIndex: 'asc' },
-        },
+        eTickets: { select: TICKET_SELECT, orderBy: { ticketIndex: 'asc' } },
       },
     });
-
     if (!booking) throw new NotFoundException('Booking not found');
 
-    const isOwner = booking.attendeeId === userId;
-    const isEventOrganizer = booking.event.organizer?.userId === userId;
-    const isAdmin = userRole === 'ADMIN';
-    if (!isOwner && !isEventOrganizer && !isAdmin) {
+    const canAccess =
+      booking.attendeeId === userId ||
+      booking.event.organizer?.userId === userId ||
+      userRole === 'ADMIN';
+    if (!canAccess) {
       throw new ForbiddenException('You do not have access to this booking');
     }
-
     return booking;
   }
 
-  async cancelBooking(bookingId: string, userId: string, dto?: CancelBookingDto) {
+  async cancelBooking(
+    bookingId: string,
+    userId: string,
+    dto?: CancelBookingDto,
+  ) {
     await this.expireSingleBookingIfDue(bookingId);
+
     const updated = await this.prisma.$transaction(async (tx) => {
       const booking = await tx.booking.findUnique({
         where: { id: bookingId },
@@ -728,11 +698,10 @@ export class BookingsService {
         throw new ForbiddenException('You can only cancel your own bookings');
       }
 
-      const cancellableStatuses: BookingStatus[] = [
-        BookingStatus.PENDING,
-        BookingStatus.PAYMENT_RECEIVED,
-      ];
-      if (!cancellableStatuses.includes(booking.status)) {
+      if (
+        booking.status !== BookingStatus.PENDING &&
+        booking.status !== BookingStatus.PAYMENT_RECEIVED
+      ) {
         throw new BadRequestException(
           `Cannot cancel a booking with status ${booking.status}`,
         );
@@ -756,11 +725,11 @@ export class BookingsService {
       });
 
       if (booking.status === BookingStatus.PENDING) {
-        const seatsToRelease = this.getSeatsForBooking(booking);
-        await tx.ticketTier.update({
-          where: { id: booking.ticketTierId },
-          data: { quantityReserved: { decrement: seatsToRelease } },
-        });
+        await this.releaseReservation(
+          tx,
+          booking.ticketTierId,
+          this.getSeatsForBooking(booking),
+        );
       }
       return cancelled;
     });
@@ -776,6 +745,73 @@ export class BookingsService {
       },
     });
     return updated;
+  }
+
+  async verifyPaymentBySms(bookingId: string, userId: string, smsText: string) {
+    const parsed = this.parseMpesaSms(smsText);
+    if (!parsed.receiptCode) {
+      throw new BadRequestException(
+        'Could not extract an M-Pesa receipt code from SMS.',
+      );
+    }
+
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        id: true,
+        attendeeId: true,
+        bookingReference: true,
+        totalAmountKes: true,
+        status: true,
+      },
+    });
+    if (!booking) throw new NotFoundException('Booking not found');
+    if (booking.attendeeId !== userId) {
+      throw new ForbiddenException(
+        'You can only verify payment for your own bookings',
+      );
+    }
+    if (booking.status === BookingStatus.CONFIRMED) {
+      return this.getBookingById(booking.id, userId);
+    }
+    if (
+      parsed.amountKes !== null &&
+      Math.round(parsed.amountKes) < booking.totalAmountKes
+    ) {
+      throw new BadRequestException(
+        `SMS amount (KES ${parsed.amountKes}) is less than booking total (KES ${booking.totalAmountKes})`,
+      );
+    }
+
+    const now = new Date();
+    const amountKes = parsed.amountKes
+      ? Math.round(parsed.amountKes)
+      : booking.totalAmountKes;
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.payment.upsert({
+        where: { mpesaReceipt: parsed.receiptCode! },
+        update: {
+          bookingId: booking.id,
+          status: PaymentStatus.SUCCESS,
+          processedAt: now,
+        },
+        create: {
+          bookingId: booking.id,
+          paymentType: PaymentType.TICKET_PAYMENT,
+          method: PaymentMethodApi.MPESA_C2B,
+          amountKes,
+          mpesaReceipt: parsed.receiptCode!,
+          mpesaPhone: parsed.phones[0] ?? null,
+          billReference: booking.bookingReference,
+          status: PaymentStatus.SUCCESS,
+          processedAt: now,
+        },
+      });
+      await this.confirmBookingPayment(booking.id, tx);
+    });
+
+    return this.getBookingById(booking.id, userId);
   }
 
   async listEventBookingsForOrganizer(
@@ -795,11 +831,9 @@ export class BookingsService {
       }),
       this.expireStaleBookings({ eventId }),
     ]);
-
     if (!event) throw new NotFoundException('Event not found');
-    const isOwner = event.organizer?.userId === userId;
-    const isAdmin = userRole === 'ADMIN';
-    if (!isOwner && !isAdmin) {
+
+    if (event.organizer?.userId !== userId && userRole !== 'ADMIN') {
       throw new ForbiddenException('You do not own this event');
     }
 
@@ -848,18 +882,8 @@ export class BookingsService {
         expiresAt: true,
         confirmedAt: true,
         createdAt: true,
-        attendee: { select: { id: true, fullName: true, email: true, phone: true } },
-        ticketTier: {
-          select: {
-            id: true,
-            name: true,
-            priceKes: true,
-            isGroupSubgroup: true,
-            groupCategory: true,
-            occupantsPerUnit: true,
-            pricingMode: true,
-          },
-        },
+        attendee: { select: ATTENDEE_SELECT },
+        ticketTier: { select: BOOKING_TIER_SELECT },
         eTickets: {
           select: {
             id: true,
@@ -938,11 +962,9 @@ export class BookingsService {
     }
 
     const ticket = await this.prisma.eTicket.findFirst({
-      where: {
-        ...(code
-          ? { ticketCode: { equals: code, mode: 'insensitive' } }
-          : { qrToken: token }),
-      },
+      where: code
+        ? { ticketCode: { equals: code, mode: 'insensitive' } }
+        : { qrToken: token },
       select: {
         id: true,
         ticketIndex: true,
@@ -979,17 +1001,16 @@ export class BookingsService {
         },
       },
     });
-
     if (!ticket) throw new NotFoundException('E-ticket not found');
     if (dto.eventId && ticket.booking.eventId !== dto.eventId) {
       throw new BadRequestException(
         'This e-ticket belongs to a different event',
       );
     }
-
-    const isOwner = ticket.booking.event.organizer?.userId === userId;
-    const isAdmin = userRole === 'ADMIN';
-    if (!isOwner && !isAdmin) {
+    if (
+      ticket.booking.event.organizer?.userId !== userId &&
+      userRole !== 'ADMIN'
+    ) {
       throw new ForbiddenException(
         'You are not authorized to check in tickets for this event',
       );
@@ -1051,10 +1072,10 @@ export class BookingsService {
           eTickets: { select: { ticketIndex: true } },
         },
       });
-
       if (!booking) {
         throw new NotFoundException('Booking not found for payment confirmation');
       }
+
       const seatsCount = this.getSeatsForBooking(booking);
 
       if (booking.status === BookingStatus.CONFIRMED) {
@@ -1066,36 +1087,33 @@ export class BookingsService {
         return { ...booking, eTickets };
       }
 
-      const confirmed = await tx.booking.update({
-        where: { id: booking.id },
-        data: { status: BookingStatus.CONFIRMED, confirmedAt: new Date() },
-        select: {
-          id: true,
-          bookingReference: true,
-          attendeeId: true,
-          eventId: true,
-          ticketTierId: true,
-          quantity: true,
-          occupantsCount: true,
-          totalAmountKes: true,
-          status: true,
-          confirmedAt: true,
+      const confirmedAt = new Date();
+      const transitioned = await tx.booking.updateMany({
+        where: {
+          id: booking.id,
+          status: {
+            in: [
+              BookingStatus.PENDING,
+              BookingStatus.PAYMENT_RECEIVED,
+              BookingStatus.EXPIRED,
+            ],
+          },
+        },
+        data: {
+          status: BookingStatus.CONFIRMED,
+          confirmedAt,
+          cancelledAt: null,
+          cancellationReason: null,
         },
       });
 
-      if (booking.status === BookingStatus.PENDING) {
-        await tx.ticketTier.update({
-          where: { id: booking.ticketTierId },
-          data: {
-            quantityReserved: { decrement: seatsCount },
-            quantitySold: { increment: seatsCount },
-          },
-        });
-      } else if (booking.status === BookingStatus.EXPIRED) {
-        await tx.ticketTier.update({
-          where: { id: booking.ticketTierId },
-          data: { quantitySold: { increment: seatsCount } },
-        });
+      if (transitioned.count > 0) {
+        await this.confirmReservationToSold(
+          tx,
+          booking.ticketTierId,
+          seatsCount,
+          booking.status === BookingStatus.PENDING,
+        );
       }
 
       const eTickets = await this.issueTicketsForBooking(
@@ -1103,182 +1121,30 @@ export class BookingsService {
         booking,
         booking.eTickets,
       );
-      return { ...confirmed, eTickets };
+      return {
+        ...booking,
+        status: BookingStatus.CONFIRMED,
+        confirmedAt,
+        eTickets,
+      };
     };
 
-    if (txClient) return run(txClient);
-    return this.prisma.$transaction(run);
-  }
+    const result = txClient
+      ? await run(txClient)
+      : await this.prisma.$transaction(run);
 
-  async verifyPaymentBySms(bookingId: string, userId: string, smsText: string) {
-    if (!smsText || !smsText.trim()) {
-      throw new BadRequestException(
-        'Please paste your M-Pesa confirmation message before verifying.',
-      );
-    }
-
-    const parsed = this.parseMpesaSms(smsText);
-    const receiptCode = parsed.receiptCode;
-    const amountKes = parsed.amountKes;
-
-    if (!receiptCode) {
-      throw new BadRequestException(
-        'Could not find a valid M-Pesa transaction code in the pasted message.',
-      );
-    }
-    if (amountKes === null) {
-      throw new BadRequestException(
-        'Could not find a valid KES amount in the pasted M-Pesa message.',
-      );
-    }
-
-    const verifiedAmountKes: number = amountKes;
-    const redirectTo = `/tickets?bookingId=${encodeURIComponent(bookingId)}`;
-
-    const result = await this.prisma.$transaction(async (tx) => {
-      const booking = await tx.booking.findUnique({
-        where: { id: bookingId },
-        include: {
-          ticketTier: true,
-          event: true,
-          attendee: { select: { id: true, phone: true } },
-          eTickets: { select: { ticketIndex: true } },
-        },
-      });
-
-      if (!booking || booking.attendeeId !== userId) {
-        throw new NotFoundException('Booking not found.');
-      }
-
-      const now = new Date();
-      const seatsCount = this.getSeatsForBooking(booking);
-
-      if (booking.status === BookingStatus.PENDING && booking.expiresAt <= now) {
-        await tx.booking.update({
-          where: { id: booking.id },
-          data: {
-            status: BookingStatus.EXPIRED,
-            cancellationReason: '5-minute reservation hold expired',
-          },
-        });
-        await tx.ticketTier.update({
-          where: { id: booking.ticketTierId },
-          data: { quantityReserved: { decrement: seatsCount } },
-        });
-        throw new BadRequestException(
-          'Your 5-minute reservation expired and the seats were released.',
-        );
-      }
-
-      if (booking.status === BookingStatus.CONFIRMED) {
-        await this.issueTicketsForBooking(tx, booking, booking.eTickets);
-        return {
-          status: BookingStatus.CONFIRMED,
-          receiptCode,
-          message:
-            'Transaction & booking complete — proceed to your tickets page.',
-          redirectTo,
-          alreadyConfirmed: true,
-          bookingReference: booking.bookingReference,
-          eventTitle: booking.event.title,
-          eventId: booking.event.id,
-        };
-      }
-
-      if (booking.status !== BookingStatus.PENDING) {
-        throw new BadRequestException(
-          `Cannot verify payment for a booking in ${booking.status} state.`,
-        );
-      }
-
-      if (Math.abs(verifiedAmountKes - booking.totalAmountKes) > 0.01) {
-        throw new BadRequestException(
-          `Message amount (KES ${verifiedAmountKes.toLocaleString()}) does not match booking total (KES ${booking.totalAmountKes.toLocaleString()}).`,
-        );
-      }
-
-      const accountPhone = this.normalizeKenyanPhone(booking.attendee?.phone);
-      if (accountPhone && parsed.phones.length > 0) {
-        const matchesPhone = parsed.phones.includes(accountPhone);
-        if (!matchesPhone) {
-          throw new BadRequestException(
-            'Phone number in the M-Pesa message does not match your account phone number.',
-          );
-        }
-      }
-
-      const duplicateReceipt = await tx.payment.findFirst({
-        where: {
-          mpesaReceipt: receiptCode,
-          bookingId: { not: booking.id },
-        },
-        select: { id: true },
-      });
-      if (duplicateReceipt) {
-        throw new ConflictException(
-          'This M-Pesa transaction code has already been used.',
-        );
-      }
-
-      await tx.booking.update({
-        where: { id: booking.id },
-        data: { status: BookingStatus.CONFIRMED, confirmedAt: now },
-      });
-
-      await tx.payment.create({
-        data: {
-          bookingId: booking.id,
-          paymentType: 'TICKET_PAYMENT',
-          method: 'MPESA_C2B',
-          amountKes: booking.totalAmountKes,
-          mpesaReceipt: receiptCode,
-          status: 'SUCCESS',
-          processedAt: now,
-        },
-      });
-
-      await this.issueTicketsForBooking(tx, booking, booking.eTickets);
-      await tx.ticketTier.update({
-        where: { id: booking.ticketTierId },
-        data: {
-          quantityReserved: { decrement: seatsCount },
-          quantitySold: { increment: seatsCount },
-        },
-      });
-
-      return {
-        status: BookingStatus.CONFIRMED,
-        receiptCode,
-        message:
-          'Transaction & booking complete — proceed to your tickets page.',
-        redirectTo,
-        alreadyConfirmed: false,
-        bookingReference: booking.bookingReference,
-        eventTitle: booking.event.title,
-        eventId: booking.event.id,
-      };
+    await this.notifySafely({
+      userId: result.attendeeId,
+      type: 'BOOKING_CONFIRMED',
+      title: 'Ticket Confirmed',
+      message: `Booking ${result.bookingReference} is confirmed and your e-tickets are ready.`,
+      metadata: {
+        bookingId: result.id,
+        bookingReference: result.bookingReference,
+        eventId: result.eventId,
+      },
     });
 
-    if (!result.alreadyConfirmed) {
-      await this.notifySafely({
-        userId,
-        type: 'BOOKING_CONFIRMED',
-        title: 'Transaction & Booking Complete',
-        message: `Your payment for ${result.eventTitle} (${result.bookingReference}) is verified. Proceed to your tickets page.`,
-        metadata: {
-          bookingId,
-          bookingReference: result.bookingReference,
-          receiptCode: result.receiptCode,
-          eventId: result.eventId,
-        },
-      });
-    }
-
-    return {
-      status: result.status,
-      receiptCode: result.receiptCode,
-      message: result.message,
-      redirectTo: result.redirectTo,
-    };
+    return result;
   }
 }

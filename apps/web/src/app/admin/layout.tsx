@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
@@ -48,7 +48,7 @@ interface AdminSidebarProps {
   onLogout: () => void;
 }
 
-function AdminSidebarImpl({ pathname, onLogout }: AdminSidebarProps) {
+function AdminSidebar({ pathname, onLogout }: AdminSidebarProps) {
   return (
     <aside className="hidden md:flex flex-col w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800">
       <div className="p-6 border-b border-slate-200 dark:border-slate-800">
@@ -114,42 +114,42 @@ function AdminSidebarImpl({ pathname, onLogout }: AdminSidebarProps) {
   );
 }
 
-const AdminSidebar = dynamic(() => Promise.resolve(AdminSidebarImpl), {
-  ssr: false,
-  loading: () => (
-    <aside className="hidden md:flex flex-col w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 p-4 space-y-3">
-      <div className="h-10 rounded-xl bg-slate-100 dark:bg-slate-800 animate-pulse" />
-      {Array.from({ length: 5 }).map((_, idx) => (
-        <div
-          key={idx}
-          className="h-10 rounded-lg bg-slate-100 dark:bg-slate-800/70 animate-pulse"
-        />
-      ))}
-    </aside>
-  ),
-});
-
 export default function AdminLayout({ children }: { children: ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
-  const token = getToken();
-  const user = getUser();
-  const ready = Boolean(token && user && user.role === 'ADMIN');
+  const [mounted, setMounted] = useState(false);
+  const [authorized, setAuthorized] = useState(false);
 
   useEffect(() => {
+    setMounted(true);
     const token = getToken();
     const user = getUser();
-    if (!token || !user || user.role !== 'ADMIN') {
-      router.replace('/login?next=/admin/dashboard');
+
+    if (!token || !user) {
+      const next = encodeURIComponent(pathname || '/admin/dashboard');
+      router.replace(`/login?next=${next}`);
+      return;
     }
-  }, [router]);
+
+    if (user.status === 'SUSPENDED') {
+      router.replace('/suspended');
+      return;
+    }
+
+    if (user.role !== 'ADMIN') {
+      router.replace('/dashboard');
+      return;
+    }
+
+    setAuthorized(true);
+  }, [pathname, router]);
 
   const handleLogout = useCallback(() => {
     clearAuth();
     router.replace('/login');
   }, [router]);
 
-  if (!ready) {
+  if (!mounted || !authorized) {
     return <FullPageLoader message="Checking admin access..." />;
   }
 

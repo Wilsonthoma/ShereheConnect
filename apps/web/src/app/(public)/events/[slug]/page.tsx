@@ -51,6 +51,18 @@ const TicketBookingPanel = dynamic(
   },
 );
 
+function parseJsonSafe(raw: string): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function EventDetailPage() {
   const params = useParams<{ slug: string }>();
   const router = useRouter();
@@ -109,7 +121,7 @@ export default function EventDetailPage() {
         case 'TABLE':
           return tr('common.group.table');
         default:
-          return category ? category : tr('common.group.bundle');
+          return category || tr('common.group.bundle');
       }
     },
     [tr],
@@ -219,6 +231,9 @@ export default function EventDetailPage() {
       setLoading(true);
       setError(null);
       setExistingBooking(null);
+      setBookingError(null);
+      setQuantity(1);
+
       try {
         const res = await fetch(
           `${API_BASE_URL}/events/${encodeURIComponent(slug)}`,
@@ -228,16 +243,26 @@ export default function EventDetailPage() {
           },
         );
         const text = await res.text();
-        const data = text ? JSON.parse(text) : null;
+        const data = parseJsonSafe(text);
 
         if (!res.ok) {
+          const serverMessage =
+            typeof data?.message === 'string' ? data.message : null;
           throw new Error(
-            data?.message || tr('evt.detail.fetchFailed', { status: res.status }),
+            serverMessage ||
+              resolveLabel(t, isSw, 'evt.detail.fetchFailed', {
+                status: res.status,
+              }),
           );
         }
 
-        if (!active) return;
-        const loadedEvent: EventDetail = data?.event ?? data;
+        if (!active || controller.signal.aborted) return;
+
+        const loadedEvent = (data?.event ?? data) as EventDetail | null;
+        if (!loadedEvent?.id) {
+          throw new Error(resolveLabel(t, isSw, 'evt.detail.loadError'));
+        }
+
         setEvent(loadedEvent);
 
         const loadedTiers = loadedEvent.ticketTiers ?? [];
@@ -251,9 +276,11 @@ export default function EventDetailPage() {
         setSelectedTierId(pickInitialTierId(soloTiers));
 
         const token = getToken();
-        if (token && loadedEvent?.id) {
+        if (token && bookingsApi.listMyBookings) {
           try {
-            const myBookingsRes = await bookingsApi.listMyBookings?.();
+            const myBookingsRes = await bookingsApi.listMyBookings();
+            if (!active || controller.signal.aborted) return;
+
             const list: BookingRecord[] = Array.isArray(myBookingsRes)
               ? myBookingsRes
               : Array.isArray(
@@ -261,25 +288,32 @@ export default function EventDetailPage() {
                   )
                 ? (myBookingsRes as { items: BookingRecord[] }).items
                 : [];
-            if (active) {
-              const activeMatch = list.find(
-                (b) =>
-                  b.event?.id === loadedEvent.id &&
-                  ACTIVE_BOOKING_STATUSES.has(String(b.status).toUpperCase()),
-              );
-              if (activeMatch) {
-                setExistingBooking(activeMatch);
-              }
+
+            const activeMatch = list.find(
+              (b) =>
+                b.event?.id === loadedEvent.id &&
+                ACTIVE_BOOKING_STATUSES.has(String(b.status).toUpperCase()),
+            );
+            if (activeMatch) {
+              setExistingBooking(activeMatch);
             }
           } catch {
-            // Non-blocking check; backend enforces duplicate prevention too
+            // Non-blocking; backend enforces duplicate booking constraints
           }
         }
       } catch (err) {
-        if (!active || (err as Error)?.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : tr('evt.detail.loadError'));
+        if (!active || controller.signal.aborted || (err as Error)?.name === 'AbortError') {
+          return;
+        }
+        setError(
+          err instanceof Error
+            ? err.message
+            : resolveLabel(t, isSw, 'evt.detail.loadError'),
+        );
       } finally {
-        if (active) setLoading(false);
+        if (active && !controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     }
 
@@ -288,7 +322,8 @@ export default function EventDetailPage() {
       active = false;
       controller.abort();
     };
-  }, [slug, tr]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slug]);
 
   const selectedTier = useMemo(
     () => visibleTiers.find((item) => item.id === selectedTierId) ?? null,
@@ -320,7 +355,7 @@ export default function EventDetailPage() {
 
   async function handleBookTickets(e: FormEvent) {
     e.preventDefault();
-    if (!event || !selectedTier) return;
+    if (!event || !selectedTier || submitting) return;
 
     if (existingBooking) {
       setBookingError(
@@ -348,15 +383,20 @@ export default function EventDetailPage() {
 
       router.push(`/bookings/${encodeURIComponent(booking.id)}/pay`);
     } catch (err) {
+      const status = (err as { status?: number; statusCode?: number })?.status ??
+        (err as { statusCode?: number })?.statusCode;
       const message =
         err instanceof Error ? err.message : tr('evt.detail.createFailed');
+
       if (
+        status === 401 ||
         message.toLowerCase().includes('unauthorized') ||
-        message.toLowerCase().includes('401')
+        message.includes('401')
       ) {
         router.push(`/login?next=${encodeURIComponent(`/events/${slug}`)}`);
         return;
       }
+
       setBookingError(
         isDuplicateBookingError(message)
           ? tr('evt.detail.duplicateBookingError')

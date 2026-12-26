@@ -1,7 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import dynamic from 'next/dynamic';
+import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { Search, MapPin, Calendar, ChevronDown, Users, X } from 'lucide-react';
@@ -37,14 +36,6 @@ const COUNTIES = [
   'Kisii',
 ];
 
-const HERO_VIDEO_SOURCES = [
-  'https://videos.pexels.com/video-files/2022395/2022395-hd_1280_720_30fps.mp4',
-  'https://assets.mixkit.co/videos/preview/mixkit-crowd-dancing-at-a-concert-with-lights-42937-large.mp4',
-];
-
-const HERO_VIDEO_POSTER =
-  'https://images.unsplash.com/photo-1492684223066-81342ee5ff30?w=1200&q=80';
-
 function getTierUnitPrice(
   tier: NonNullable<EventItem['ticketTiers']>[number],
 ): number {
@@ -60,73 +51,10 @@ function getTierUnitPrice(
   return tier.priceKes;
 }
 
-function AmbientHeroVideoImpl() {
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [srcIndex, setSrcIndex] = useState(0);
-
-  useEffect(() => {
-    const el = videoRef.current;
-    if (!el) return;
-    el.muted = true;
-    const promise = el.play();
-    if (promise && typeof promise.catch === 'function') {
-      promise.catch(() => {});
-    }
-  }, [srcIndex]);
-
-  const handleError = () => {
-    setSrcIndex((prev) =>
-      prev + 1 < HERO_VIDEO_SOURCES.length ? prev + 1 : prev,
-    );
-  };
-
-  return (
-    <div className="relative h-60 sm:h-72 md:h-80 w-full overflow-hidden">
-      <video
-        ref={videoRef}
-        key={HERO_VIDEO_SOURCES[srcIndex]}
-        src={HERO_VIDEO_SOURCES[srcIndex]}
-        poster={HERO_VIDEO_POSTER}
-        autoPlay
-        loop
-        muted
-        playsInline
-        preload="metadata"
-        onCanPlay={() => {
-          videoRef.current?.play().catch(() => {});
-        }}
-        onError={handleError}
-        className="w-full h-full object-cover scale-[1.03] opacity-85 dark:opacity-75"
-      />
-
-      {/* Seamless horizontal & vertical edge fades blending into right content & page surface */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-slate-50/35 to-slate-50 dark:from-transparent dark:via-[#2B2B2B]/45 dark:to-[#2B2B2B]"
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-50 via-transparent to-slate-50/70 dark:from-[#2B2B2B] dark:via-transparent dark:to-[#2B2B2B]/70"
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-slate-50/80 to-transparent dark:from-[#2B2B2B]/80"
-      />
-    </div>
-  );
-}
-
-const AmbientHeroVideo = dynamic(() => Promise.resolve(AmbientHeroVideoImpl), {
-  ssr: false,
-  loading: () => (
-    <div className="h-60 sm:h-72 md:h-80 w-full rounded-2xl bg-slate-200/70 dark:bg-slate-800/70 animate-pulse" />
-  ),
-});
-
 export default function EventsPage() {
   const searchParams = useSearchParams();
   const initialCategory = searchParams.get('category');
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
 
   const [events, setEvents] = useState<EventItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -137,6 +65,21 @@ export default function EventsPage() {
     initialCategory,
   );
   const [county, setCounty] = useState('');
+
+  const localeTag = language === 'sw' ? 'sw-KE' : 'en-KE';
+  const dateFormatter = useMemo(
+    () =>
+      new Intl.DateTimeFormat(localeTag, {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+      }),
+    [localeTag],
+  );
+  const numberFormatter = useMemo(
+    () => new Intl.NumberFormat(localeTag),
+    [localeTag],
+  );
 
   useEffect(() => {
     let active = true;
@@ -180,58 +123,48 @@ export default function EventsPage() {
 
   return (
     <main className="min-h-screen bg-slate-50 dark:bg-[#2B2B2B] transition-colors">
-      <section className="relative overflow-hidden bg-gradient-to-b from-[#E0F2FE]/60 via-slate-50 to-slate-50 dark:from-[#1E293B]/75 dark:via-[#2B2B2B] dark:to-[#2B2B2B] py-10 md:py-14">
+      <section className="relative overflow-hidden bg-gradient-to-b from-[#E0F2FE]/60 via-slate-50 to-slate-50 dark:from-[#1E293B]/75 dark:via-[#2B2B2B] dark:to-[#2B2B2B] py-12 md:py-16">
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#29ABE2]/10 via-transparent to-[#1A8CC4]/10"
         />
 
-        <div className="container-fluid max-w-7xl relative">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-center">
-            <div className="lg:col-span-6">
-              <AmbientHeroVideo />
-            </div>
+        <div className="container-fluid max-w-4xl relative text-center space-y-6">
+          <div className="space-y-3">
+            <h1 className="text-4xl sm:text-5xl text-slate-900 dark:text-white leading-tight">
+              {t('events.hero.title')}
+            </h1>
+            <p className="text-base sm:text-lg text-slate-600 dark:text-slate-300 max-w-2xl mx-auto leading-relaxed">
+              {t('events.hero.subtitle')}
+            </p>
+          </div>
 
-            <div className="lg:col-span-6 space-y-5 text-left relative z-10">
-              <div className="space-y-2">
-                <h1
-                  className="text-4xl sm:text-5xl text-slate-900 dark:text-white leading-tight"
+          <div className="max-w-xl mx-auto">
+            <label htmlFor="events-search-input" className="sr-only">
+              {t('events.search.placeholder')}
+            </label>
+            <div className="flex items-center gap-3 bg-white dark:bg-[#3A3A3A] rounded-full shadow-lg px-5 py-3 border border-slate-200/70 dark:border-slate-700 focus-within:border-[#29ABE2] transition-colors">
+              <Search className="w-5 h-5 text-slate-400 shrink-0" />
+              <input
+                id="events-search-input"
+                type="text"
+                placeholder={t('events.search.placeholder')}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="flex-1 bg-transparent outline-none text-slate-800 dark:text-slate-100 placeholder:text-slate-400 min-w-0"
+              />
+              {search && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSearch('')}
+                  aria-label="Clear search"
+                  className="rounded-full p-1.5 h-auto min-w-0 text-slate-400 hover:text-slate-700 dark:hover:text-white"
                 >
-                  {t('events.hero.title')}
-                </h1>
-                <p className="text-base sm:text-lg text-slate-600 dark:text-slate-300 max-w-xl leading-relaxed">
-                  {t('events.hero.subtitle')}
-                </p>
-              </div>
-
-              <div className="max-w-xl">
-                <label htmlFor="events-search-input" className="sr-only">
-                  {t('events.search.placeholder')}
-                </label>
-                <div className="flex items-center gap-3 bg-white dark:bg-[#3A3A3A] rounded-full shadow-2xl px-5 py-3 border border-transparent dark:border-slate-700 focus-within:border-[#29ABE2] transition-colors">
-                  <Search className="w-5 h-5 text-slate-400 dark:text-slate-400 shrink-0" />
-                  <input
-                    id="events-search-input"
-                    type="text"
-                    placeholder={t('events.search.placeholder')}
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    className="flex-1 bg-transparent outline-none text-slate-800 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 min-w-0"
-                  />
-                  {search && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => setSearch('')}
-                      aria-label="Clear search"
-                      className="rounded-full p-1.5 h-auto min-w-0 text-slate-400 hover:text-slate-700 dark:hover:text-white"
-                    >
-                      <X className="w-4 h-4" />
-                    </Button>
-                  )}
-                </div>
-              </div>
+                  <X className="w-4 h-4" />
+                </Button>
+              )}
             </div>
           </div>
         </div>
@@ -360,6 +293,8 @@ export default function EventsPage() {
                   key={event.id}
                   event={event}
                   eagerImage={index < 4}
+                  dateFormatter={dateFormatter}
+                  numberFormatter={numberFormatter}
                 />
               ))}
             </div>
@@ -373,27 +308,15 @@ export default function EventsPage() {
 function PublicEventCard({
   event,
   eagerImage = false,
+  dateFormatter,
+  numberFormatter,
 }: {
   event: EventItem;
   eagerImage?: boolean;
+  dateFormatter: Intl.DateTimeFormat;
+  numberFormatter: Intl.NumberFormat;
 }) {
-  const { t, language } = useLanguage();
-  const localeTag = language === 'sw' ? 'sw-KE' : 'en-KE';
-
-  const dateFormatter = useMemo(
-    () =>
-      new Intl.DateTimeFormat(localeTag, {
-        day: 'numeric',
-        month: 'short',
-        year: 'numeric',
-      }),
-    [localeTag],
-  );
-
-  const numberFormatter = useMemo(
-    () => new Intl.NumberFormat(localeTag),
-    [localeTag],
-  );
+  const { t } = useLanguage();
 
   const cheapestPrice = useMemo(() => {
     const activeTiers = (event.ticketTiers ?? []).filter(

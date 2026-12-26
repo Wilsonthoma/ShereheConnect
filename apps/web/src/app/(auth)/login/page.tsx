@@ -1,31 +1,44 @@
 'use client';
 
-import { useState, useEffect, useMemo, Suspense } from 'react';
+import { useState, useEffect, useMemo, useCallback, Suspense } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Mail, Lock, Eye, EyeOff, AlertCircle } from 'lucide-react';
 import { AuthLayout } from '@/components/auth';
 import { FullPageLoader } from '@/components/ui';
 import { authApi, ApiException } from '@/lib/api';
-import { setAuth, getHomeRoute, isLoggedIn } from '@/lib/auth';
+import { setAuth, clearAuth, getHomeRoute, isLoggedIn, getUser } from '@/lib/auth';
 import { toast } from '@/lib/toast';
 import { validateEmail, validatePassword } from '@/lib/validation';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
 
 type FieldName = 'email' | 'password';
 
+function resolveDestination(role: string, nextParam: string | null): string {
+  const home = getHomeRoute(role);
+  if (role === 'ADMIN' || role === 'ORGANIZER') return home;
+  if (nextParam && nextParam.startsWith('/') && nextParam !== '/') {
+    return nextParam;
+  }
+  return home;
+}
+
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { t } = useLanguage();
+
   const nextParam = searchParams.get('next');
   const expiredParam = searchParams.get('expired');
   const verifiedParam = searchParams.get('verified');
 
-  const tr = (key: string, fallback: string): string => {
-    const value = t(key);
-    return value === key ? fallback : value;
-  };
+  const tr = useCallback(
+    (key: string, fallback: string): string => {
+      const value = t(key);
+      return value === key ? fallback : value;
+    },
+    [t],
+  );
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -34,7 +47,9 @@ function LoginForm() {
     password: false,
   });
   const [showPassword, setShowPassword] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
+  const [phase, setPhase] = useState<'idle' | 'submitting' | 'redirecting'>('idle');
+
+  const isBusy = phase !== 'idle';
 
   useEffect(() => {
     if (expiredParam === '1') {
@@ -49,29 +64,21 @@ function LoginForm() {
   }, [verifiedParam]);
 
   useEffect(() => {
-    if (!isLoggedIn()) return;
-    const userRaw = localStorage.getItem('attendee_user');
-    if (userRaw) {
-      try {
-        const u = JSON.parse(userRaw);
-        if (u.status === 'SUSPENDED') {
-          router.replace('/suspended');
-        } else {
-          let destination = getHomeRoute(u.role);
-          if (
-            u.role === 'ATTENDEE' &&
-            nextParam &&
-            nextParam.startsWith('/') &&
-            nextParam !== '/'
-          ) {
-            destination = nextParam;
-          }
-          router.replace(destination);
-        }
-      } catch {
-        /* ignore */
-      }
+    if (nextParam && nextParam.startsWith('/') && nextParam !== '/') {
+      router.prefetch(nextParam);
     }
+  }, [router, nextParam]);
+
+  useEffect(() => {
+    if (!isLoggedIn()) return;
+    const u = getUser();
+    if (!u) return;
+
+    if (u.status === 'SUSPENDED') {
+      router.replace('/suspended');
+      return;
+    }
+    router.replace(resolveDestination(u.role, nextParam));
   }, [router, nextParam]);
 
   const errors = useMemo(() => {
@@ -83,24 +90,21 @@ function LoginForm() {
     return e;
   }, [email, password]);
 
-  const getError = (field: FieldName): string =>
-    touched[field] ? errors[field] : '';
+  const getError = (field: FieldName): string => (touched[field] ? errors[field] : '');
   const isFormValid = (): boolean => !errors.email && !errors.password;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setTouched({ email: true, password: true });
-    if (!isFormValid() || isLoading) return;
+    if (!isFormValid() || isBusy) return;
 
-    setIsLoading(true);
+    setPhase('submitting');
     try {
       const res = await authApi.login(email.trim().toLowerCase(), password);
 
       if (res.user.status === 'SUSPENDED') {
-        localStorage.setItem(
-          'attendee_user',
-          JSON.stringify({ ...res.user, status: 'SUSPENDED' }),
-        );
+        clearAuth();
+        setPhase('redirecting');
         router.replace('/suspended');
         return;
       }
@@ -109,7 +113,9 @@ function LoginForm() {
         throw new Error('Could not start your session. Please try again.');
       }
 
-      // Save the session
+      const destination = resolveDestination(res.user.role, nextParam);
+      router.prefetch(destination);
+
       setAuth(res.accessToken, res.refreshToken ?? null, {
         id: res.user.id,
         email: res.user.email,
@@ -120,26 +126,22 @@ function LoginForm() {
         suspensionReason: null,
       });
 
-      toast.success(
-        tr('auth.login.welcomeToast', 'Welcome back!'),
-        `${tr('auth.login.signedInAs', 'Signed in as')} ${res.user.fullName}`,
-      );
+      setPhase('redirecting');
+      window.setTimeout(() => {
+        toast.success(
+          tr('auth.login.welcomeToast', 'Welcome back!'),
+          `${tr('auth.login.signedInAs', 'Signed in as')} ${res.user.fullName}`,
+        );
+      }, 150);
 
-      const requestedDestination =
-        res.user.role === 'ADMIN' || res.user.role === 'ORGANIZER'
-          ? null
-          : nextParam && nextParam.startsWith('/') && nextParam !== '/'
-            ? nextParam
-            : null;
-      router.replace(requestedDestination || getHomeRoute(res.user.role));
-      
+      router.replace(destination);
     } catch (err) {
       const msg =
         err instanceof ApiException
           ? err.message
           : tr('auth.login.error.generic', 'Something went wrong. Please try again.');
       toast.error(tr('auth.login.error.title', 'Login failed'), msg);
-      setIsLoading(false);
+      setPhase('idle');
     }
   };
 
@@ -178,7 +180,7 @@ function LoginForm() {
           error={getError('email')}
           leftIcon={<Mail className="w-4 h-4" />}
           autoComplete="email"
-          disabled={isLoading}
+          disabled={isBusy}
         />
         <FormField
           type={showPassword ? 'text' : 'password'}
@@ -191,7 +193,7 @@ function LoginForm() {
           rightIcon={
             <button
               type="button"
-              onClick={() => setShowPassword(!showPassword)}
+              onClick={() => setShowPassword((prev) => !prev)}
               className="text-slate-500 dark:text-white/50 hover:text-gold transition-colors"
               tabIndex={-1}
             >
@@ -199,7 +201,7 @@ function LoginForm() {
             </button>
           }
           autoComplete="current-password"
-          disabled={isLoading}
+          disabled={isBusy}
         />
 
         <div className="flex items-center justify-between text-xs pt-1">
@@ -214,17 +216,22 @@ function LoginForm() {
 
         <button
           type="submit"
-          disabled={isLoading}
+          disabled={isBusy}
           className="w-full mt-2 py-3 rounded-xl bg-brand-gradient text-white text-sm font-bold hover:-translate-y-0.5 hover:shadow-lg active:translate-y-0 disabled:opacity-60 transition-all flex items-center justify-center gap-2"
         >
-          {isLoading ? (
+          {phase === 'submitting' && (
             <>
               <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
               {tr('auth.login.submitting', 'Logging in...')}
             </>
-          ) : (
-            tr('auth.login.submit', 'Log In')
           )}
+          {phase === 'redirecting' && (
+            <>
+              <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+              {tr('auth.login.redirecting', 'Redirecting to your workspace...')}
+            </>
+          )}
+          {phase === 'idle' && tr('auth.login.submit', 'Log In')}
         </button>
       </form>
     </AuthLayout>
@@ -259,12 +266,18 @@ function FormField({
   const hasError = !!error;
   return (
     <div>
-      <div className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border transition-all ${
-        hasError
-          ? 'border-red-500/60 focus-within:border-red-500 bg-slate-100 dark:bg-white/5'
-          : 'border-slate-300 dark:border-white/15 bg-slate-100 dark:bg-white/5 focus-within:border-gold focus-within:bg-white dark:focus-within:bg-white/8'
-      }`}>
-        {leftIcon && <span className={`shrink-0 ${hasError ? 'text-red-500/70' : 'text-slate-500 dark:text-white/40'}`}>{leftIcon}</span>}
+      <div
+        className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border transition-all ${
+          hasError
+            ? 'border-red-500/60 focus-within:border-red-500 bg-slate-100 dark:bg-white/5'
+            : 'border-slate-300 dark:border-white/15 bg-slate-100 dark:bg-white/5 focus-within:border-gold focus-within:bg-white dark:focus-within:bg-white/8'
+        }`}
+      >
+        {leftIcon && (
+          <span className={`shrink-0 ${hasError ? 'text-red-500/70' : 'text-slate-500 dark:text-white/40'}`}>
+            {leftIcon}
+          </span>
+        )}
         <input
           type={type}
           placeholder={placeholder}

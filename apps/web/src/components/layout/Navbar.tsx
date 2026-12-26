@@ -15,10 +15,12 @@ import { NotificationBell } from '@/components/shared/NotificationBell';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
 import type { Language } from '@/lib/i18n/translations';
 
-const LANGUAGES: { code: Language; label: string }[] = [
-  { code: 'en', label: 'English' },
-  { code: 'sw', label: 'Kiswahili' },
+const LANGUAGES: { code: Language; label: string; shortLabel: string }[] = [
+  { code: 'en', label: 'English', shortLabel: 'EN' },
+  { code: 'sw', label: 'Kiswahili', shortLabel: 'SW' },
 ];
+
+const HOVER_CLOSE_DELAY_MS = 120;
 
 type OpenPanel = 'menu' | 'language' | 'notifications' | 'account' | null;
 type MobileSection =
@@ -46,6 +48,49 @@ export function Navbar() {
 
   const isLandingPage = pathname === '/';
 
+  const cancelClose = useCallback(() => {
+    if (closeTimer.current) {
+      clearTimeout(closeTimer.current);
+      closeTimer.current = null;
+    }
+  }, []);
+
+  const scheduleClose = useCallback(
+    (delayMs = HOVER_CLOSE_DELAY_MS) => {
+      cancelClose();
+      closeTimer.current = setTimeout(() => {
+        setOpenPanel(null);
+        closeTimer.current = null;
+      }, delayMs);
+    },
+    [cancelClose],
+  );
+
+  const closePanelImmediate = useCallback(() => {
+    cancelClose();
+    setOpenPanel(null);
+  }, [cancelClose]);
+
+  const openMenu = useCallback(
+    (panel: OpenPanel) => {
+      cancelClose();
+      setOpenPanel(panel);
+    },
+    [cancelClose],
+  );
+
+  const togglePanel = useCallback(
+    (panel: Exclude<OpenPanel, null>) => {
+      cancelClose();
+      setOpenPanel((prev) => (prev === panel ? null : panel));
+    },
+    [cancelClose],
+  );
+
+  useEffect(() => {
+    return () => cancelClose();
+  }, [cancelClose]);
+
   /* ============================================
      AUTH SYNC — poll every 60s + react to expiry event
   ============================================ */
@@ -55,17 +100,12 @@ export function Navbar() {
       setUser(getUser());
     };
 
-    // Initial state
     sync();
 
-    // Focus + cross-tab storage sync
     window.addEventListener('focus', sync);
     window.addEventListener('storage', sync);
-
-    // When the API client detects an expired session → update immediately
     window.addEventListener('sherehe:auth-expired', sync);
 
-    // Periodic poll — catches silent expiry while idle
     const interval = setInterval(sync, 60_000);
 
     return () => {
@@ -76,17 +116,25 @@ export function Navbar() {
     };
   }, []);
 
-  /* ---------- Outside click closes desktop panels ---------- */
+  /* ---------- Outside click & Escape close desktop panels ---------- */
   useEffect(() => {
-    const handler = (e: MouseEvent) => {
+    const handleMouseDown = (e: MouseEvent) => {
       if (navRef.current && !navRef.current.contains(e.target as Node)) {
-        setOpenPanel(null);
+        closePanelImmediate();
       }
     };
-    document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
-  }, []);
-
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closePanelImmediate();
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [closePanelImmediate]);
 
   /* ---------- Body scroll lock when mobile panel open ---------- */
   useEffect(() => {
@@ -117,33 +165,19 @@ export function Navbar() {
     };
   }, [mobileOpen]);
 
-  const cancelClose = useCallback(() => {
-    if (closeTimer.current) {
-      clearTimeout(closeTimer.current);
-      closeTimer.current = null;
-    }
-  }, []);
-
-  const scheduleClose = useCallback(() => {
-    cancelClose();
-    setOpenPanel(null);
-  }, [cancelClose]);
-
-  const openMenu = (panel: OpenPanel) => {
-    cancelClose();
-    setOpenPanel(panel);
-  };
-
   const toggleMobileSection = (section: MobileSection) => {
     setMobileSection((prev) => (prev === section ? null : section));
   };
 
   const handleLogout = () => {
+    closePanelImmediate();
     clearAuth();
     router.replace('/login');
   };
 
   const initials = user ? getInitials(user.fullName) : 'U';
+  const currentLang =
+    LANGUAGES.find((l) => l.code === language) ?? LANGUAGES[0];
 
   const isActive = (href: string) =>
     pathname === href || pathname.startsWith(href + '/');
@@ -226,7 +260,7 @@ export function Navbar() {
   const columns = loggedIn ? userMenuColumns : guestMenuColumns;
 
   /* ============================================
-     MEGA PANEL RENDERER (desktop)
+     MEGA PANEL RENDERER (desktop & tablet)
      ============================================ */
   const renderMegaPanel = () => {
     if (openPanel === 'menu') {
@@ -243,6 +277,7 @@ export function Navbar() {
                     <li key={item.href + item.label}>
                       <Link
                         href={item.href}
+                        onClick={closePanelImmediate}
                         className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
                       >
                         {item.label}
@@ -268,14 +303,15 @@ export function Navbar() {
               {LANGUAGES.map((lang) => (
                 <button
                   key={lang.code}
+                  type="button"
                   onClick={() => {
                     setLanguage(lang.code);
-                    setOpenPanel(null);
+                    closePanelImmediate();
                   }}
                   className={`flex items-center justify-center px-5 py-4 rounded-xl font-semibold transition-all ${
                     language === lang.code
                       ? 'bg-gold/10 text-gold'
-                      : 'bg-slate-100 dark:bg-slate-800/50 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-gold'
+                      : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-gold'
                   }`}
                 >
                   {lang.label}
@@ -300,7 +336,7 @@ export function Navbar() {
               </p>
               <Link
                 href="/login"
-                onClick={() => setOpenPanel(null)}
+                onClick={closePanelImmediate}
                 className="inline-flex items-center justify-center px-8 py-3 rounded-full bg-brand-gradient text-white text-sm font-bold hover:-translate-y-0.5 hover:shadow-lg transition-all"
               >
                 {t('nav.login')}
@@ -321,6 +357,7 @@ export function Navbar() {
                 <li>
                   <Link
                     href="/tickets"
+                    onClick={closePanelImmediate}
                     className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
                   >
                     {t('nav.myTickets')}
@@ -329,6 +366,7 @@ export function Navbar() {
                 <li>
                   <Link
                     href="/bookings"
+                    onClick={closePanelImmediate}
                     className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
                   >
                     {t('nav.myBookings')}
@@ -337,6 +375,7 @@ export function Navbar() {
                 <li>
                   <Link
                     href="/bookings?status=past"
+                    onClick={closePanelImmediate}
                     className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
                   >
                     {t('nav.pastEvents')}
@@ -353,6 +392,7 @@ export function Navbar() {
                 <li>
                   <Link
                     href="/dashboard"
+                    onClick={closePanelImmediate}
                     className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
                   >
                     {t('nav.dashboard')}
@@ -361,6 +401,7 @@ export function Navbar() {
                 <li>
                   <Link
                     href="/profile"
+                    onClick={closePanelImmediate}
                     className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
                   >
                     {t('nav.myProfile')}
@@ -369,6 +410,7 @@ export function Navbar() {
                 <li>
                   <Link
                     href="/settings"
+                    onClick={closePanelImmediate}
                     className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
                   >
                     {t('nav.settings')}
@@ -379,6 +421,7 @@ export function Navbar() {
 
             <div>
               <button
+                type="button"
                 onClick={handleLogout}
                 className="text-sm font-semibold text-red-500 hover:text-red-600 transition-colors"
               >
@@ -400,24 +443,26 @@ export function Navbar() {
 
   return (
     <header
-      className="
+      onMouseEnter={cancelClose}
+      onMouseLeave={() => scheduleClose()}
+      className={`
         fixed top-0 left-0 right-0 z-50
         bg-white dark:bg-slate-950
-        border-b border-slate-200 dark:border-slate-800
-        shadow-sm dark:shadow-lg
         transition-colors
-      "
+        ${openPanel ? 'shadow-2xl' : 'shadow-sm dark:shadow-lg'}
+      `}
     >
-      <div ref={navRef} className="relative">
+      <div ref={navRef} className="relative bg-white dark:bg-slate-950">
         <div className="container-fluid">
           <div
-            className={`relative flex items-center justify-between ${NAV_HEIGHT} gap-3`}
+            className={`relative flex items-center justify-between ${NAV_HEIGHT} gap-2 lg:gap-3`}
           >
             {/* ==================== LEFT ZONE ==================== */}
-            <div className="flex items-center gap-2 md:gap-3 min-w-0 shrink-0">
+            <div className="flex items-center gap-1.5 md:gap-2 lg:gap-3 min-w-0 shrink-0">
               <Link
                 href="/"
                 aria-label="Sherehe Connect Home"
+                onClick={closePanelImmediate}
                 className="flex items-center shrink-0 group"
               >
                 <div className="relative w-10 h-10 rounded-xl bg-brand-gradient flex items-center justify-center shadow-md group-hover:scale-105 group-hover:shadow-lg transition-all shrink-0">
@@ -432,12 +477,11 @@ export function Navbar() {
 
               {/* Menu trigger */}
               <button
+                type="button"
                 onMouseEnter={() => openMenu('menu')}
-                onMouseLeave={scheduleClose}
-                onClick={() =>
-                  setOpenPanel(openPanel === 'menu' ? null : 'menu')
-                }
-                className={`hidden md:flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-semibold transition-all shrink-0 ${
+                onClick={() => togglePanel('menu')}
+                aria-expanded={openPanel === 'menu'}
+                className={`hidden md:flex items-center gap-1.5 px-2.5 lg:px-3 py-2 rounded-lg text-sm font-semibold transition-all shrink-0 ${
                   openPanel === 'menu'
                     ? 'text-gold bg-slate-100 dark:bg-slate-800'
                     : 'text-slate-700 dark:text-slate-200 hover:text-gold hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -453,23 +497,20 @@ export function Navbar() {
                 </span>
               </button>
 
-              {/* Language trigger */}
+              {/* Language trigger (visible on tablet md+ and desktop) */}
               <button
+                type="button"
                 onMouseEnter={() => openMenu('language')}
-                onMouseLeave={scheduleClose}
-                onClick={() =>
-                  setOpenPanel(openPanel === 'language' ? null : 'language')
-                }
-                className={`hidden lg:flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-semibold transition-all shrink-0 ${
+                onClick={() => togglePanel('language')}
+                aria-expanded={openPanel === 'language'}
+                className={`hidden md:flex items-center gap-1.5 px-2.5 lg:px-3 py-2 rounded-lg text-sm font-semibold transition-all shrink-0 ${
                   openPanel === 'language'
                     ? 'text-gold bg-slate-100 dark:bg-slate-800'
                     : 'text-slate-700 dark:text-slate-200 hover:text-gold hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
-                <span>
-                  {LANGUAGES.find((l) => l.code === language)?.label ||
-                    'English'}
-                </span>
+                <span className="lg:hidden">{currentLang.shortLabel}</span>
+                <span className="hidden lg:inline">{currentLang.label}</span>
                 <span
                   className={`text-xs transition-transform duration-200 ${
                     openPanel === 'language' ? 'rotate-180' : ''
@@ -484,7 +525,8 @@ export function Navbar() {
             <div className="hidden md:flex absolute left-1/2 -translate-x-1/2 items-center pointer-events-none">
               <Link
                 href="/events"
-                className={`inline-flex items-center px-4 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap pointer-events-auto ${
+                onClick={closePanelImmediate}
+                className={`inline-flex items-center px-3 lg:px-4 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap pointer-events-auto ${
                   isActive('/events')
                     ? 'text-gold bg-slate-100 dark:bg-slate-800'
                     : 'text-slate-700 dark:text-slate-200 hover:text-gold hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -507,17 +549,17 @@ export function Navbar() {
               {!loggedIn ? (
                 <Link
                   href="/login"
+                  onClick={closePanelImmediate}
                   className="hidden md:inline-flex items-center justify-center px-4 lg:px-5 py-2 rounded-full bg-brand-gradient text-white text-sm font-semibold hover:-translate-y-0.5 hover:shadow-lg transition-all shrink-0"
                 >
                   {t('nav.login')}
                 </Link>
               ) : (
                 <button
+                  type="button"
                   onMouseEnter={() => openMenu('account')}
-                  onMouseLeave={scheduleClose}
-                  onClick={() =>
-                    setOpenPanel(openPanel === 'account' ? null : 'account')
-                  }
+                  onClick={() => togglePanel('account')}
+                  aria-expanded={openPanel === 'account'}
                   className={`hidden md:flex items-center gap-2 px-2 lg:px-3 py-2 rounded-full border transition-all shrink-0 ${
                     openPanel === 'account'
                       ? 'border-gold bg-slate-100 dark:bg-slate-800 text-gold'
@@ -542,6 +584,7 @@ export function Navbar() {
 
               {/* Mobile hamburger */}
               <button
+                type="button"
                 onClick={() => setMobileOpen(!mobileOpen)}
                 aria-label={mobileOpen ? 'Close menu' : 'Open menu'}
                 className="md:hidden w-10 h-10 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:text-gold hover:bg-slate-100 dark:hover:bg-slate-800 transition-all shrink-0"
@@ -556,23 +599,11 @@ export function Navbar() {
           </div>
         </div>
 
-        {/* ==================== TRANSLUCENT PAGE BACKDROP ==================== */}
+        {/* ==================== DESKTOP & TABLET MEGA PANEL ==================== */}
         {openPanel && (
           <div
-            aria-hidden="true"
             onMouseEnter={cancelClose}
-            onMouseLeave={scheduleClose}
-            onClick={() => setOpenPanel(null)}
-            className="hidden md:block fixed inset-x-0 top-[70px] bottom-0 bg-slate-900/75 dark:bg-slate-950/85 backdrop-blur-[2px] z-30 transition-opacity duration-200"
-          />
-        )}
-
-        {/* ==================== DESKTOP MEGA PANEL ==================== */}
-        {openPanel && (
-          <div
-            className="hidden md:block absolute top-full left-0 right-0 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 shadow-2xl z-40 animate-fade-in-up"
-            onMouseEnter={cancelClose}
-            onMouseLeave={scheduleClose}
+            className="hidden md:block absolute top-full left-0 right-0 bg-white dark:bg-slate-950 z-40 animate-fade-in-up"
           >
             {renderMegaPanel()}
           </div>
@@ -580,20 +611,17 @@ export function Navbar() {
 
         {/* ==================== MOBILE PANEL ==================== */}
         {mobileOpen && (
-          <div className="md:hidden absolute top-full left-0 right-0 bg-white dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 shadow-2xl max-h-[calc(100vh-64px)] overflow-y-auto z-40">
+          <div className="md:hidden absolute top-full left-0 right-0 bg-white dark:bg-slate-950 shadow-2xl max-h-[calc(100vh-64px)] overflow-y-auto z-40">
             <div className="container-fluid py-2">
-              {/* Language */}
               <MobileAccordion
-                label={`${t('nav.language')} · ${
-                  LANGUAGES.find((l) => l.code === language)?.label ||
-                  'English'
-                }`}
+                label={`${t('nav.language')} · ${currentLang.label}`}
                 open={mobileSection === 'language'}
                 onToggle={() => toggleMobileSection('language')}
               >
                 {LANGUAGES.map((lang) => (
                   <button
                     key={lang.code}
+                    type="button"
                     onClick={() => {
                       setLanguage(lang.code);
                       setMobileSection(null);
@@ -612,7 +640,6 @@ export function Navbar() {
                 ))}
               </MobileAccordion>
 
-              {/* Events */}
               <Link
                 href="/events"
                 onClick={() => setMobileOpen(false)}
@@ -625,7 +652,6 @@ export function Navbar() {
                 <span>{t('nav.events')}</span>
               </Link>
 
-              {/* Logged-in: My Events */}
               {loggedIn && (
                 <MobileAccordion
                   label={t('nav.myEvents')}
@@ -653,7 +679,6 @@ export function Navbar() {
                 </MobileAccordion>
               )}
 
-              {/* Logged-in: Account */}
               {loggedIn && (
                 <MobileAccordion
                   label={t('nav.account')}
@@ -679,6 +704,7 @@ export function Navbar() {
                     onClick={() => setMobileOpen(false)}
                   />
                   <button
+                    type="button"
                     onClick={handleLogout}
                     className="w-full text-left px-3 py-3 rounded-lg text-sm font-semibold text-red-500 hover:text-red-600 hover:bg-red-500/5 transition-all"
                   >
@@ -687,7 +713,6 @@ export function Navbar() {
                 </MobileAccordion>
               )}
 
-              {/* Company */}
               <MobileAccordion
                 label={t('nav.company')}
                 open={mobileSection === 'company'}
@@ -719,7 +744,6 @@ export function Navbar() {
                 />
               </MobileAccordion>
 
-              {/* Help */}
               <MobileAccordion
                 label={t('nav.help')}
                 open={mobileSection === 'help'}
@@ -751,7 +775,6 @@ export function Navbar() {
                 />
               </MobileAccordion>
 
-              {/* For Organizers — landing + guest only */}
               {isLandingPage && !loggedIn && (
                 <MobileAccordion
                   label={t('nav.forOrganizers')}
@@ -785,7 +808,6 @@ export function Navbar() {
                 </MobileAccordion>
               )}
 
-              {/* Login CTA — guest */}
               {!loggedIn && (
                 <div className="py-4">
                   <Link
@@ -801,13 +823,19 @@ export function Navbar() {
           </div>
         )}
       </div>
+
+      {/* ==================== TRANSLUCENT PAGE BACKDROP ==================== */}
+      {openPanel && (
+        <div
+          aria-hidden="true"
+          onClick={closePanelImmediate}
+          className="hidden md:block fixed inset-x-0 top-[70px] bottom-0 bg-slate-900/75 dark:bg-slate-950/85 backdrop-blur-[2px] -z-10 transition-opacity duration-200"
+        />
+      )}
     </header>
   );
 }
 
-/* ============================================
-   MobileAccordion
-   ============================================ */
 function MobileAccordion({
   label,
   open,
@@ -822,6 +850,7 @@ function MobileAccordion({
   return (
     <div className="border-b border-slate-200 dark:border-slate-800">
       <button
+        type="button"
         onClick={onToggle}
         className="w-full flex items-center justify-between py-4 text-sm font-bold uppercase tracking-wider text-slate-800 dark:text-slate-100 hover:text-gold transition-colors"
       >
@@ -839,9 +868,6 @@ function MobileAccordion({
   );
 }
 
-/* ============================================
-   MobileLink
-   ============================================ */
 function MobileLink({
   href,
   label,

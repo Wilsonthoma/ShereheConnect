@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -7,18 +8,25 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PrismaService } from '../prisma/prisma.service';
-import { NotificationsService } from '../notifications/notifications.service';
-import { DarajaService } from './daraja.service';
-import { InitiateSubscriptionDto } from './dto/initiate-subscription.dto';
 import {
   BillingInterval,
   KycStatus,
   PaymentMethodApi,
   PaymentStatus,
   PaymentType,
+  Prisma,
   SubscriptionStatus,
 } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { DarajaService } from './daraja.service';
+import { InitiateSubscriptionDto } from './dto/initiate-subscription.dto';
+
+type StkInitMeta = {
+  organizerId?: string;
+  planId?: string;
+  userId?: string;
+};
 
 @Injectable()
 export class SubscriptionsPaymentService {
@@ -31,23 +39,57 @@ export class SubscriptionsPaymentService {
     private readonly config: ConfigService,
   ) {}
 
+  private assertCallbackSecret(callbackSecret?: string): void {
+    const expectedSecret = this.config.get<string>('MPESA_CALLBACK_SECRET');
+    if (expectedSecret && callbackSecret !== expectedSecret) {
+      this.logger.warn('Rejected M-Pesa callback with invalid secret token.');
+      throw new UnauthorizedException('Invalid callback signature.');
+    }
+  }
+
+  private extractInitMeta(raw: unknown): StkInitMeta {
+    if (!raw || typeof raw !== 'object') return {};
+    const record = raw as Record<string, unknown>;
+    const nested =
+      record.initiation && typeof record.initiation === 'object'
+        ? (record.initiation as Record<string, unknown>)
+        : record;
+    return {
+      organizerId:
+        typeof nested.organizerId === 'string' ? nested.organizerId : undefined,
+      planId: typeof nested.planId === 'string' ? nested.planId : undefined,
+      userId: typeof nested.userId === 'string' ? nested.userId : undefined,
+    };
+  }
+
+  private async getOrganizerProfileId(userId: string): Promise<string> {
+    const profile = await this.prisma.organizerProfile.findUnique({
+      where: { userId },
+      select: { id: true },
+    });
+    if (!profile) throw new NotFoundException('Organizer profile not found.');
+    return profile.id;
+  }
+
   async initiateUpgrade(userId: string, dto: InitiateSubscriptionDto) {
     const profile = await this.prisma.organizerProfile.findUnique({
       where: { userId },
-      include: {
+      select: {
+        id: true,
+        kycStatus: true,
         subscriptions: {
           where: { status: SubscriptionStatus.ACTIVE },
           orderBy: { createdAt: 'desc' },
           take: 1,
-          include: { plan: true },
+          select: {
+            currentPeriodEnd: true,
+            plan: { select: { code: true, name: true } },
+          },
         },
       },
     });
 
-    if (!profile) {
-      throw new NotFoundException('Organizer profile not found.');
-    }
-
+    if (!profile) throw new NotFoundException('Organizer profile not found.');
     if (profile.kycStatus !== KycStatus.VERIFIED) {
       throw new ForbiddenException(
         'Your KYC must be verified before upgrading your subscription.',
@@ -57,13 +99,15 @@ export class SubscriptionsPaymentService {
     const targetPlan = await this.prisma.subscriptionPlan.findUnique({
       where: { code: dto.planCode },
     });
-
     if (!targetPlan || !targetPlan.isActive) {
-      throw new NotFoundException(`Subscription plan ${dto.planCode} is unavailable.`);
+      throw new NotFoundException(
+        `Subscription plan ${dto.planCode} is unavailable.`,
+      );
     }
-
     if (targetPlan.priceKes <= 0) {
-      throw new BadRequestException('Selected plan does not require M-Pesa payment.');
+      throw new BadRequestException(
+        'Selected plan does not require M-Pesa payment.',
+      );
     }
 
     const currentSub = profile.subscriptions[0];
@@ -98,18 +142,17 @@ export class SubscriptionsPaymentService {
         merchantRequestId: stkResponse.MerchantRequestID,
         status: PaymentStatus.PENDING,
         rawCallbackPayload: {
-          organizerId: profile.id,
-          userId,
-          planId: targetPlan.id,
-          planCode: targetPlan.code,
-          initiatedAt: new Date().toISOString(),
+          initiation: {
+            organizerId: profile.id,
+            userId,
+            planId: targetPlan.id,
+            planCode: targetPlan.code,
+            initiatedAt: new Date().toISOString(),
+          },
         },
       },
+      select: { id: true },
     });
-
-    this.logger.log(
-      `STK Push initiated for organizer ${profile.id} -> plan ${targetPlan.code} (${stkResponse.CheckoutRequestID})`,
-    );
 
     return {
       paymentId: payment.id,
@@ -117,29 +160,23 @@ export class SubscriptionsPaymentService {
       merchantRequestId: stkResponse.MerchantRequestID,
       customerMessage: stkResponse.CustomerMessage,
       amountKes: targetPlan.priceKes,
-      plan: {
-        code: targetPlan.code,
-        name: targetPlan.name,
-      },
+      plan: { code: targetPlan.code, name: targetPlan.name },
     };
   }
 
-  async handleStkCallback(payload: any, callbackSecret?: string) {
-    const expectedSecret = this.config.get<string>('MPESA_CALLBACK_SECRET');
-    if (expectedSecret && callbackSecret !== expectedSecret) {
-      this.logger.warn('Rejected STK callback with invalid secret token.');
-      throw new UnauthorizedException('Invalid callback signature.');
-    }
+  async handleStkCallback(payload: unknown, callbackSecret?: string) {
+    this.assertCallbackSecret(callbackSecret);
 
-    const stkCallback = payload?.Body?.stkCallback;
-    if (!stkCallback?.CheckoutRequestID) {
-      this.logger.warn(`Malformed STK callback payload: ${JSON.stringify(payload)}`);
+    const stkCallback = (payload as any)?.Body?.stkCallback;
+    const checkoutRequestId: string | undefined =
+      stkCallback?.CheckoutRequestID;
+    if (!checkoutRequestId) {
       throw new BadRequestException('Invalid STK callback structure.');
     }
 
-    const checkoutRequestId: string = stkCallback.CheckoutRequestID;
     const resultCode = Number(stkCallback.ResultCode);
     const resultDesc: string = stkCallback.ResultDesc || 'Unknown result';
+    const now = new Date();
 
     const payment = await this.prisma.payment.findFirst({
       where: {
@@ -147,77 +184,49 @@ export class SubscriptionsPaymentService {
         paymentType: PaymentType.SUBSCRIPTION_PAYMENT,
       },
     });
-
     if (!payment) {
-      this.logger.warn(`No matching subscription payment for CheckoutRequestID: ${checkoutRequestId}`);
       return { ResultCode: 0, ResultDesc: 'Accepted (untracked request)' };
     }
-
-    if (payment.status === PaymentStatus.SUCCESS || payment.status === PaymentStatus.FAILED) {
-      this.logger.log(`Duplicate STK callback ignored for ${checkoutRequestId}`);
+    if (
+      payment.status === PaymentStatus.SUCCESS ||
+      payment.status === PaymentStatus.FAILED
+    ) {
       return { ResultCode: 0, ResultDesc: 'Already processed' };
     }
 
+    const callbackJson = payload as Prisma.InputJsonValue;
+
     if (resultCode !== 0) {
-      await this.prisma.payment.update({
-        where: { id: payment.id },
+      await this.prisma.payment.updateMany({
+        where: { id: payment.id, status: PaymentStatus.PENDING },
         data: {
           status: PaymentStatus.FAILED,
           failureReason: resultDesc,
-          rawCallbackPayload: payload,
-          processedAt: new Date(),
+          rawCallbackPayload: callbackJson,
+          processedAt: now,
         },
       });
-      this.logger.log(`Subscription STK failed (${checkoutRequestId}): ${resultDesc}`);
       return { ResultCode: 0, ResultDesc: 'Failure recorded' };
     }
 
-    const items: Array<{ Name: string; Value?: string | number }> =
+    const items: Array<{ Name?: string; Value?: string | number }> =
       stkCallback.CallbackMetadata?.Item ?? [];
     const getMeta = (name: string) => items.find((i) => i.Name === name)?.Value;
 
     const paidAmount = Number(getMeta('Amount') ?? 0);
     const mpesaReceipt = String(getMeta('MpesaReceiptNumber') ?? '').trim();
-    const phoneUsed = String(getMeta('PhoneNumber') ?? payment.mpesaPhone ?? '');
+    const phoneUsed = String(
+      getMeta('PhoneNumber') ?? payment.mpesaPhone ?? '',
+    );
 
     if (!mpesaReceipt) {
-      this.logger.error(`Missing MpesaReceiptNumber in successful callback: ${checkoutRequestId}`);
       throw new BadRequestException('Missing M-Pesa receipt number.');
     }
 
-    const duplicateReceipt = await this.prisma.payment.findUnique({
-      where: { mpesaReceipt },
-    });
-    if (duplicateReceipt) {
-      this.logger.warn(`Duplicate MpesaReceiptNumber ignored: ${mpesaReceipt}`);
-      return { ResultCode: 0, ResultDesc: 'Duplicate receipt ignored' };
-    }
-
-    if (Math.round(paidAmount) < payment.amountKes) {
-      await this.prisma.payment.update({
-        where: { id: payment.id },
-        data: {
-          status: PaymentStatus.MISMATCHED,
-          mpesaReceipt,
-          mpesaPhone: phoneUsed,
-          failureReason: `Expected KES ${payment.amountKes}, received KES ${paidAmount}`,
-          rawCallbackPayload: payload,
-          processedAt: new Date(),
-        },
-      });
-      this.logger.warn(
-        `Amount mismatch for ${checkoutRequestId}: expected ${payment.amountKes}, got ${paidAmount}`,
-      );
-      return { ResultCode: 0, ResultDesc: 'Amount mismatch logged' };
-    }
-
-    const initMeta = (payment.rawCallbackPayload as Record<string, any>) || {};
-    const organizerId: string | undefined = initMeta.organizerId;
-    const planId: string | undefined = initMeta.planId;
-    const userId: string | undefined = initMeta.userId;
-
+    const { organizerId, planId, userId } = this.extractInitMeta(
+      payment.rawCallbackPayload,
+    );
     if (!organizerId || !planId) {
-      this.logger.error(`Missing organizerId/planId metadata on payment ${payment.id}`);
       throw new BadRequestException('Corrupted payment initiation metadata.');
     }
 
@@ -228,103 +237,122 @@ export class SubscriptionsPaymentService {
       throw new NotFoundException('Target subscription plan not found.');
     }
 
-    const now = new Date();
-    const periodEnd = this.calculatePeriodEnd(now, plan.billingInterval);
-
-    await this.prisma.$transaction(async (tx) => {
-      await tx.subscription.updateMany({
-        where: {
-          organizerId,
-          status: SubscriptionStatus.ACTIVE,
-        },
+    if (Math.round(paidAmount) < payment.amountKes) {
+      await this.prisma.payment.updateMany({
+        where: { id: payment.id, status: PaymentStatus.PENDING },
         data: {
-          status: SubscriptionStatus.CANCELLED,
-          cancelledAt: now,
-        },
-      });
-
-      const newSubscription = await tx.subscription.create({
-        data: {
-          organizerId,
-          planId: plan.id,
-          status: SubscriptionStatus.ACTIVE,
-          currentPeriodStart: now,
-          currentPeriodEnd: periodEnd,
-          gracePeriodEnd: new Date(periodEnd.getTime() + 3 * 24 * 60 * 60 * 1000),
-          retryCount: 0,
-        },
-      });
-
-      await tx.payment.update({
-        where: { id: payment.id },
-        data: {
-          subscriptionId: newSubscription.id,
-          status: PaymentStatus.SUCCESS,
+          status: PaymentStatus.MISMATCHED,
           mpesaReceipt,
           mpesaPhone: phoneUsed,
-          rawCallbackPayload: payload,
+          failureReason: `Expected KES ${payment.amountKes}, received KES ${paidAmount}`,
+          rawCallbackPayload: callbackJson,
           processedAt: now,
         },
       });
-
-      await tx.auditLog.create({
-        data: {
-          userId: userId ?? null,
-          action: 'SUBSCRIPTION_UPGRADED',
-          entityType: 'Subscription',
-          entityId: newSubscription.id,
-          changes: {
-            planCode: plan.code,
-            amountKes: paidAmount,
-            mpesaReceipt,
-            checkoutRequestId,
-          },
-        },
-      });
-    });
-
-    if (userId) {
-      await this.notifications.create({
-        userId,
-        title: 'Subscription Activated',
-        message: `Your ${plan.name} subscription is now active (Receipt: ${mpesaReceipt}).`,
-        type: 'SUBSCRIPTION_ACTIVATED',
-        metadata: { planCode: plan.code, mpesaReceipt },
-      });
+      return { ResultCode: 0, ResultDesc: 'Amount mismatch logged' };
     }
 
-    this.logger.log(
-      `Subscription activated for organizer ${organizerId} on ${plan.code} (Receipt: ${mpesaReceipt})`,
-    );
+    const periodEnd = this.calculatePeriodEnd(now, plan.billingInterval);
+
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const claimed = await tx.payment.updateMany({
+          where: { id: payment.id, status: PaymentStatus.PENDING },
+          data: {
+            status: PaymentStatus.SUCCESS,
+            mpesaReceipt,
+            mpesaPhone: phoneUsed,
+            rawCallbackPayload: callbackJson,
+            processedAt: now,
+          },
+        });
+        if (claimed.count === 0) {
+          throw new ConflictException('ALREADY_PROCESSED');
+        }
+
+        await tx.subscription.updateMany({
+          where: { organizerId, status: SubscriptionStatus.ACTIVE },
+          data: { status: SubscriptionStatus.CANCELLED, cancelledAt: now },
+        });
+
+        const newSubscription = await tx.subscription.create({
+          data: {
+            organizerId,
+            planId: plan.id,
+            status: SubscriptionStatus.ACTIVE,
+            currentPeriodStart: now,
+            currentPeriodEnd: periodEnd,
+            gracePeriodEnd: new Date(
+              periodEnd.getTime() + 3 * 24 * 60 * 60 * 1000,
+            ),
+            retryCount: 0,
+          },
+        });
+
+        await tx.payment.update({
+          where: { id: payment.id },
+          data: { subscriptionId: newSubscription.id },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            userId: userId ?? null,
+            action: 'SUBSCRIPTION_UPGRADED',
+            entityType: 'Subscription',
+            entityId: newSubscription.id,
+            changes: {
+              planCode: plan.code,
+              amountKes: paidAmount,
+              mpesaReceipt,
+              checkoutRequestId,
+            },
+          },
+        });
+      });
+    } catch (err: unknown) {
+      if (
+        err instanceof ConflictException &&
+        err.message === 'ALREADY_PROCESSED'
+      ) {
+        return { ResultCode: 0, ResultDesc: 'Already processed' };
+      }
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2002'
+      ) {
+        return { ResultCode: 0, ResultDesc: 'Duplicate receipt ignored' };
+      }
+      throw err;
+    }
+
+    if (userId) {
+      await this.notifications
+        .create({
+          userId,
+          title: 'Subscription Activated',
+          message: `Your ${plan.name} subscription is now active (Receipt: ${mpesaReceipt}).`,
+          type: 'SUBSCRIPTION_ACTIVATED',
+          metadata: { planCode: plan.code, mpesaReceipt },
+        })
+        .catch(() => undefined);
+    }
 
     return { ResultCode: 0, ResultDesc: 'Success' };
   }
 
   async getPaymentStatus(userId: string, checkoutRequestId: string) {
-    const profile = await this.prisma.organizerProfile.findUnique({
-      where: { userId },
-      select: { id: true },
-    });
-    if (!profile) throw new NotFoundException('Organizer profile not found.');
-
+    const profileId = await this.getOrganizerProfileId(userId);
     const payment = await this.prisma.payment.findFirst({
       where: {
         checkoutRequestId,
         paymentType: PaymentType.SUBSCRIPTION_PAYMENT,
       },
-      include: {
-        subscription: {
-          include: { plan: true },
-        },
-      },
+      include: { subscription: { include: { plan: true } } },
     });
+    if (!payment) throw new NotFoundException('Payment request not found.');
 
-    if (!payment) {
-      throw new NotFoundException('Payment request not found.');
-    }
-
-    const meta = (payment.rawCallbackPayload as Record<string, any>) || {};
-    if (meta.organizerId && meta.organizerId !== profile.id) {
+    const meta = this.extractInitMeta(payment.rawCallbackPayload);
+    if (meta.organizerId && meta.organizerId !== profileId) {
       throw new ForbiddenException('Access denied to this payment record.');
     }
 
@@ -341,18 +369,11 @@ export class SubscriptionsPaymentService {
   }
 
   async listSubscriptionPayments(userId: string) {
-    const profile = await this.prisma.organizerProfile.findUnique({
-      where: { userId },
-      select: { id: true },
-    });
-    if (!profile) throw new NotFoundException('Organizer profile not found.');
-
+    const profileId = await this.getOrganizerProfileId(userId);
     return this.prisma.payment.findMany({
       where: {
         paymentType: PaymentType.SUBSCRIPTION_PAYMENT,
-        subscription: {
-          organizerId: profile.id,
-        },
+        subscription: { organizerId: profileId },
       },
       orderBy: { createdAt: 'desc' },
       include: {
@@ -365,13 +386,9 @@ export class SubscriptionsPaymentService {
 
   private calculatePeriodEnd(start: Date, interval: BillingInterval): Date {
     const end = new Date(start);
-    if (interval === BillingInterval.ANNUAL) {
-      end.setFullYear(end.getFullYear() + 1);
-    } else if (interval === BillingInterval.QUARTERLY) {
-      end.setMonth(end.getMonth() + 3);
-    } else {
-      end.setMonth(end.getMonth() + 1);
-    }
+    if (interval === BillingInterval.ANNUAL) end.setFullYear(end.getFullYear() + 1);
+    else if (interval === BillingInterval.QUARTERLY) end.setMonth(end.getMonth() + 3);
+    else end.setMonth(end.getMonth() + 1);
     return end;
   }
 }

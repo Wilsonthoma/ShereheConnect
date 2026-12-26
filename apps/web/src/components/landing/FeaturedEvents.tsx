@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
 
@@ -46,7 +46,10 @@ function isEventFeatured(item: Record<string, unknown>): boolean {
   const raw = item.isFeatured ?? item.featured ?? item.is_featured;
   if (typeof raw === 'boolean') return raw;
   if (typeof raw === 'number') return raw === 1;
-  if (typeof raw === 'string') return raw.toLowerCase() === 'true' || raw === '1';
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase();
+    return normalized === 'true' || normalized === '1';
+  }
   return false;
 }
 
@@ -65,18 +68,20 @@ function extractEventsList(payload: unknown): Record<string, unknown>[] {
   }
   if (payload && typeof payload === 'object') {
     const obj = payload as Record<string, unknown>;
+    const nestedData =
+      obj.data && typeof obj.data === 'object'
+        ? (obj.data as Record<string, unknown>)
+        : undefined;
+
     const candidates = [
       obj.events,
       obj.data,
       obj.items,
       obj.results,
-      obj.data && typeof obj.data === 'object'
-        ? (obj.data as Record<string, unknown>).events
-        : undefined,
-      obj.data && typeof obj.data === 'object'
-        ? (obj.data as Record<string, unknown>).items
-        : undefined,
+      nestedData?.events,
+      nestedData?.items,
     ];
+
     for (const candidate of candidates) {
       if (Array.isArray(candidate)) {
         return candidate.filter(
@@ -90,23 +95,35 @@ function extractEventsList(payload: unknown): Record<string, unknown>[] {
 }
 
 function normalizeEvent(raw: Record<string, unknown>, index: number): Event {
+  const rawPrice = Number(raw.price ?? raw.priceKes ?? raw.price_kes ?? 0);
+  const rawOriginal =
+    raw.originalPrice !== undefined
+      ? Number(raw.originalPrice)
+      : raw.original_price !== undefined
+        ? Number(raw.original_price)
+        : undefined;
+
   return {
-    id: String(raw.id ?? raw._id ?? `event-${index}`),
+    id: String(raw.id ?? raw._id ?? raw.slug ?? `event-${index}`),
     title: String(raw.title ?? ''),
     category: String(raw.category ?? ''),
-    venue: String(raw.venue ?? ''),
+    venue: String(raw.venue ?? raw.venueName ?? raw.venue_name ?? ''),
     county: String(raw.county ?? ''),
-    date: String(raw.date ?? ''),
-    price: Number(raw.price ?? 0),
+    date: String(raw.date ?? raw.startsAt ?? raw.starts_at ?? ''),
+    price: Number.isFinite(rawPrice) ? rawPrice : 0,
     originalPrice:
-      raw.originalPrice !== undefined ? Number(raw.originalPrice) : undefined,
+      rawOriginal !== undefined && Number.isFinite(rawOriginal)
+        ? rawOriginal
+        : undefined,
     isFeatured: isEventFeatured(raw),
     imageUrl:
       typeof raw.imageUrl === 'string'
         ? raw.imageUrl
         : typeof raw.image_url === 'string'
           ? raw.image_url
-          : undefined,
+          : typeof raw.coverImageUrl === 'string'
+            ? raw.coverImageUrl
+            : undefined,
   };
 }
 
@@ -116,6 +133,7 @@ export function FeaturedEvents({
 }: FeaturedEventsProps) {
   const { t } = useLanguage();
   const sectionRef = useRef<HTMLElement>(null);
+
   const hasExplicitEvents = Array.isArray(events) && events.length > 0;
   const [fetchedEvents, setFetchedEvents] = useState<Event[]>([]);
   const [loading, setLoading] = useState<boolean>(!hasExplicitEvents);
@@ -123,14 +141,15 @@ export function FeaturedEvents({
 
   const displayedEvents = hasExplicitEvents ? events : fetchedEvents;
   const total = displayedEvents.length;
+  const targetUrl = useMemo(() => resolveEndpoint(apiEndpoint), [apiEndpoint]);
 
   useEffect(() => {
     if (hasExplicitEvents) {
+      setLoading(false);
       return;
     }
 
     const controller = new AbortController();
-    const targetUrl = resolveEndpoint(apiEndpoint);
 
     const loadFeaturedEvents = async () => {
       setLoading(true);
@@ -139,13 +158,12 @@ export function FeaturedEvents({
           signal: controller.signal,
           cache: 'no-store',
         });
+
         if (!res.ok) {
-          console.error(
-            `Featured events request failed (${res.status})`,
-          );
           setFetchedEvents([]);
           return;
         }
+
         const payload = await res.json();
         if (controller.signal.aborted) return;
 
@@ -157,7 +175,8 @@ export function FeaturedEvents({
         setFetchedEvents(filteredRaw.map(normalizeEvent));
       } catch (err) {
         if (!controller.signal.aborted) {
-          console.error('Error loading featured events:', err);
+          // Network/CORS/API-down failures are expected during local restarts;
+          // avoid noisy unhandled errors and inspect DevTools Network tab.
           setFetchedEvents([]);
         }
       } finally {
@@ -167,9 +186,9 @@ export function FeaturedEvents({
       }
     };
 
-    loadFeaturedEvents();
+    void loadFeaturedEvents();
     return () => controller.abort();
-  }, [apiEndpoint, hasExplicitEvents]);
+  }, [targetUrl, hasExplicitEvents]);
 
   useEffect(() => {
     const el = sectionRef.current;
@@ -183,11 +202,10 @@ export function FeaturedEvents({
     const computeTarget = () => {
       const rect = el.getBoundingClientRect();
       const vh = window.innerHeight;
-      const start = vh * 1.0;
+      const start = vh;
       const end = vh * 0.2;
-      const totalRange = start - end;
       const scrolled = start - rect.top;
-      return Math.max(0, Math.min(1, scrolled / totalRange));
+      return Math.max(0, Math.min(1, scrolled / (start - end)));
     };
 
     const tick = () => {
@@ -215,7 +233,7 @@ export function FeaturedEvents({
     window.addEventListener('resize', onScroll);
     target = computeTarget();
     current = target;
-    tick();
+    setProgress(current);
 
     return () => {
       cancelAnimationFrame(rafId);
@@ -226,56 +244,33 @@ export function FeaturedEvents({
 
   if (!loading && total === 0) return null;
 
-  const headerReveal = (() => {
-    const start = 0.0;
-    const end = 0.3;
-    const local = Math.max(0, Math.min(1, (progress - start) / (end - start)));
-    const eased = 1 - Math.pow(1 - local, 3);
-    return {
-      opacity: loading ? 1 : eased,
-      transform: loading ? 'translateY(0)' : `translateY(${24 * (1 - eased)}px)`,
-    };
-  })();
+  const easeOutCubic = (v: number) => 1 - Math.pow(1 - v, 3);
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 
-  const getCardState = (index: number) => {
-    const STAGGER = Math.min(0.1, 0.5 / Math.max(1, total - 1));
-    const DURATION = 0.32;
-
-    const enterStart = 0.15 + index * STAGGER;
-    const enterEnd = enterStart + DURATION;
-
-    const local = Math.max(
-      0,
-      Math.min(1, (progress - enterStart) / (enterEnd - enterStart)),
-    );
-    const eased = 1 - Math.pow(1 - local, 3);
-
-    const enterY = 60 * (1 - eased);
-    const enterZ = -140 * (1 - eased);
-    const enterRotateX = 12 * (1 - eased);
-    const enterScale = 0.9 + 0.1 * eased;
-
-    return {
-      transform: `perspective(1200px) translate3d(0, ${enterY}px, ${enterZ}px) rotateX(${enterRotateX}deg) scale(${enterScale})`,
-      opacity: eased,
-      willChange: 'transform, opacity',
-      transition:
-        'transform 0.6s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.4s ease',
-    };
+  const headerEased = easeOutCubic(clamp01(progress / 0.3));
+  const headerReveal = {
+    opacity: loading ? 1 : headerEased,
+    transform: loading ? 'translateY(0)' : `translateY(${24 * (1 - headerEased)}px)`,
   };
 
-  const ctaReveal = (() => {
-    const start = 0.75;
-    const end = 0.95;
-    const local = Math.max(0, Math.min(1, (progress - start) / (end - start)));
-    const eased = 1 - Math.pow(1 - local, 3);
+  const ctaEased = easeOutCubic(clamp01((progress - 0.75) / 0.2));
+  const ctaReveal = {
+    opacity: loading ? 1 : ctaEased,
+    transform: loading
+      ? 'translateY(0) scale(1)'
+      : `translateY(${16 * (1 - ctaEased)}px) scale(${0.96 + 0.04 * ctaEased})`,
+  };
+
+  const getCardState = (index: number) => {
+    const stagger = Math.min(0.1, 0.5 / Math.max(1, total - 1));
+    const enterStart = 0.15 + index * stagger;
+    const eased = easeOutCubic(clamp01((progress - enterStart) / 0.32));
+
     return {
-      opacity: loading ? 1 : eased,
-      transform: loading
-        ? 'translateY(0) scale(1)'
-        : `translateY(${16 * (1 - eased)}px) scale(${0.96 + 0.04 * eased})`,
+      transform: `perspective(1200px) translate3d(0, ${60 * (1 - eased)}px, ${-140 * (1 - eased)}px) rotateX(${12 * (1 - eased)}deg) scale(${0.9 + 0.1 * eased})`,
+      opacity: eased,
     };
-  })();
+  };
 
   return (
     <section
@@ -323,8 +318,8 @@ export function FeaturedEvents({
                       transformStyle: 'preserve-3d',
                       transform: state.transform,
                       opacity: state.opacity,
-                      willChange: state.willChange,
-                      transition: state.transition,
+                      transition:
+                        'transform 0.6s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.4s ease',
                     }}
                   >
                     <Link
@@ -377,18 +372,16 @@ export function FeaturedEvents({
                           </div>
 
                           <div className="flex items-center justify-between gap-3">
-                            {event.price !== undefined && (
-                              <div className="flex items-baseline gap-2">
-                                <span className="text-sm sm:text-base font-bold text-gold drop-shadow-md">
-                                  KES {event.price.toLocaleString()}
+                            <div className="flex items-baseline gap-2">
+                              <span className="text-sm sm:text-base font-bold text-gold drop-shadow-md">
+                                KES {event.price.toLocaleString()}
+                              </span>
+                              {event.originalPrice !== undefined && (
+                                <span className="text-xs text-white/60 line-through">
+                                  KES {event.originalPrice.toLocaleString()}
                                 </span>
-                                {event.originalPrice && (
-                                  <span className="text-xs text-white/60 line-through">
-                                    KES {event.originalPrice.toLocaleString()}
-                                  </span>
-                                )}
-                              </div>
-                            )}
+                              )}
+                            </div>
 
                             <span
                               className="
