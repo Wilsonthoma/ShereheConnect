@@ -8,9 +8,11 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { timingSafeEqual } from 'crypto';
 import {
   BillingInterval,
   KycStatus,
+  MpesaLedgerStatus,
   PaymentMethodApi,
   PaymentStatus,
   PaymentType,
@@ -41,7 +43,14 @@ export class SubscriptionsPaymentService {
 
   private assertCallbackSecret(callbackSecret?: string): void {
     const expectedSecret = this.config.get<string>('MPESA_CALLBACK_SECRET');
-    if (expectedSecret && callbackSecret !== expectedSecret) {
+    if (!expectedSecret) return;
+
+    const actual = Buffer.from(callbackSecret ?? '', 'utf8');
+    const expected = Buffer.from(expectedSecret, 'utf8');
+    if (
+      actual.length !== expected.length ||
+      !timingSafeEqual(actual, expected)
+    ) {
       this.logger.warn('Rejected M-Pesa callback with invalid secret token.');
       throw new UnauthorizedException('Invalid callback signature.');
     }
@@ -214,7 +223,9 @@ export class SubscriptionsPaymentService {
     const getMeta = (name: string) => items.find((i) => i.Name === name)?.Value;
 
     const paidAmount = Number(getMeta('Amount') ?? 0);
-    const mpesaReceipt = String(getMeta('MpesaReceiptNumber') ?? '').trim();
+    const mpesaReceipt = String(getMeta('MpesaReceiptNumber') ?? '')
+      .trim()
+      .toUpperCase();
     const phoneUsed = String(
       getMeta('PhoneNumber') ?? payment.mpesaPhone ?? '',
     );
@@ -253,6 +264,10 @@ export class SubscriptionsPaymentService {
     }
 
     const periodEnd = this.calculatePeriodEnd(now, plan.billingInterval);
+    const maskedPhone =
+      phoneUsed.length >= 7
+        ? `${phoneUsed.slice(0, 5)}***${phoneUsed.slice(-3)}`
+        : phoneUsed || null;
 
     try {
       await this.prisma.$transaction(async (tx) => {
@@ -269,6 +284,25 @@ export class SubscriptionsPaymentService {
         if (claimed.count === 0) {
           throw new ConflictException('ALREADY_PROCESSED');
         }
+
+        await tx.mpesaLedgerTransaction.upsert({
+          where: { receiptCode: mpesaReceipt },
+          update: {
+            amountKes: Math.round(paidAmount),
+            accountRef: payment.billReference ?? undefined,
+            rawPayload: callbackJson,
+          },
+          create: {
+            receiptCode: mpesaReceipt,
+            amountKes: Math.round(paidAmount),
+            shortcode: this.config.get<string>('MPESA_SHORTCODE') ?? 'STK',
+            accountRef: payment.billReference ?? null,
+            payerPhoneMasked: maskedPhone,
+            transactionAt: now,
+            rawPayload: callbackJson,
+            status: MpesaLedgerStatus.ALLOCATED,
+          },
+        });
 
         await tx.subscription.updateMany({
           where: { organizerId, status: SubscriptionStatus.ACTIVE },
@@ -386,8 +420,10 @@ export class SubscriptionsPaymentService {
 
   private calculatePeriodEnd(start: Date, interval: BillingInterval): Date {
     const end = new Date(start);
-    if (interval === BillingInterval.ANNUAL) end.setFullYear(end.getFullYear() + 1);
-    else if (interval === BillingInterval.QUARTERLY) end.setMonth(end.getMonth() + 3);
+    if (interval === BillingInterval.ANNUAL)
+      end.setFullYear(end.getFullYear() + 1);
+    else if (interval === BillingInterval.QUARTERLY)
+      end.setMonth(end.getMonth() + 3);
     else end.setMonth(end.getMonth() + 1);
     return end;
   }

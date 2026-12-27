@@ -84,6 +84,7 @@ enum GroupPricingMode {
 
 enum BookingStatus {
   PENDING
+  PENDING_VERIFICATION
   PAYMENT_RECEIVED
   CONFIRMED
   EXPIRED
@@ -104,9 +105,22 @@ enum PaymentMethodApi {
 
 enum PaymentStatus {
   PENDING
+  PENDING_REVIEW
   SUCCESS
   FAILED
   MISMATCHED
+}
+
+enum MpesaLedgerStatus {
+  RECEIVED
+  ALLOCATED
+  DISPUTED
+}
+
+enum PaymentClaimStatus {
+  VERIFIED
+  PENDING_REVIEW
+  REJECTED
 }
 
 enum TicketStatus {
@@ -161,6 +175,7 @@ model User {
 
   organizerProfile    OrganizerProfile?
   bookings            Booking[]
+  paymentClaims       PaymentClaim[]
   approvedEvents      Event[]            @relation("EventApprover")
   eventReviews        EventReview[]
   scannedTickets      ETicket[]          @relation("TicketScanner")
@@ -264,7 +279,7 @@ model PaymentMethod {
   methodType    PaymentMethodType @map("method_type")
   shortcode     String?           @db.VarChar(20)
   accountNumber String?           @map("account_number") @db.VarChar(50)
-  phoneNumber   String?           @map("phone_number") @db.VarChar(20)
+  phoneNumber   String?           @db.VarChar(20)
   displayLabel  String?           @map("display_label") @db.VarChar(100)
   c2bRegistered Boolean           @default(false) @map("c2b_registered")
   isActive      Boolean           @default(true) @map("is_active")
@@ -401,6 +416,8 @@ model Booking {
   unitPriceKes       Int           @map("unit_price_kes")
   totalAmountKes     Int           @map("total_amount_kes")
   status             BookingStatus @default(PENDING)
+  claimedReceiptCode String?       @unique @map("claimed_receipt_code") @db.VarChar(50)
+  verificationNote   String?       @map("verification_note") @db.Text
   expiresAt          DateTime      @map("expires_at") @db.Timestamptz
   confirmedAt        DateTime?     @map("confirmed_at") @db.Timestamptz
   cancelledAt        DateTime?     @map("cancelled_at") @db.Timestamptz
@@ -408,11 +425,13 @@ model Booking {
   createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz
   updatedAt          DateTime      @updatedAt @map("updated_at") @db.Timestamptz
 
-  attendee   User       @relation(fields: [attendeeId], references: [id])
-  event      Event      @relation(fields: [eventId], references: [id])
-  ticketTier TicketTier @relation(fields: [ticketTierId], references: [id])
-  payments   Payment[]
-  eTickets   ETicket[]
+  attendee         User                    @relation(fields: [attendeeId], references: [id])
+  event            Event                   @relation(fields: [eventId], references: [id])
+  ticketTier       TicketTier              @relation(fields: [ticketTierId], references: [id])
+  payments         Payment[]
+  eTickets         ETicket[]
+  paymentClaims    PaymentClaim[]
+  claimedLedgerRow MpesaLedgerTransaction? @relation("ClaimedLedgerBooking")
 
   @@index([attendeeId, createdAt])
   @@index([attendeeId, eventId, status])
@@ -422,7 +441,7 @@ model Booking {
   @@map("bookings")
 }
 
-// ---------- PAYMENTS ----------
+// ---------- PAYMENTS & MPESA LEDGER ----------
 
 model Payment {
   id                 String           @id @default(uuid()) @db.Uuid
@@ -453,6 +472,52 @@ model Payment {
   @@index([paymentType])
   @@index([checkoutRequestId])
   @@map("payments")
+}
+
+model MpesaLedgerTransaction {
+  id               String            @id @default(uuid()) @db.Uuid
+  receiptCode      String            @unique @map("receipt_code") @db.VarChar(50)
+  amountKes        Int               @map("amount_kes")
+  shortcode        String            @db.VarChar(20)
+  accountRef       String?           @map("account_ref") @db.VarChar(100)
+  payerPhoneMasked String?           @map("payer_phone_masked") @db.VarChar(30)
+  transactionAt    DateTime          @map("transaction_at") @db.Timestamptz
+  rawPayload       Json              @default("{}") @map("raw_payload")
+  status           MpesaLedgerStatus @default(RECEIVED)
+  claimedBookingId String?           @unique @map("claimed_booking_id") @db.Uuid
+  createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime          @updatedAt @map("updated_at") @db.Timestamptz
+
+  claimedBooking Booking?       @relation("ClaimedLedgerBooking", fields: [claimedBookingId], references: [id])
+  claims         PaymentClaim[]
+
+  @@index([shortcode, accountRef])
+  @@index([status, transactionAt])
+  @@map("mpesa_ledger_transactions")
+}
+
+model PaymentClaim {
+  id             String             @id @default(uuid()) @db.Uuid
+  bookingId      String             @map("booking_id") @db.Uuid
+  userId         String             @map("user_id") @db.Uuid
+  ledgerTxId     String?            @map("ledger_tx_id") @db.Uuid
+  receiptCode    String             @map("receipt_code") @db.VarChar(50)
+  smsSha256      String             @map("sms_sha256") @db.VarChar(64)
+  status         PaymentClaimStatus @default(PENDING_REVIEW)
+  mismatchReason String?            @map("mismatch_reason") @db.Text
+  createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime           @updatedAt @map("updated_at") @db.Timestamptz
+
+  booking  Booking                 @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  user     User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ledgerTx MpesaLedgerTransaction? @relation(fields: [ledgerTxId], references: [id])
+
+  @@index([receiptCode])
+  @@index([bookingId, receiptCode, smsSha256])
+  @@index([bookingId])
+  @@index([userId])
+  @@index([status, createdAt])
+  @@map("payment_claims")
 }
 
 // ---------- E-TICKETS ----------

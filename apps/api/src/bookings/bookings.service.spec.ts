@@ -1,12 +1,61 @@
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
+import {
+  BookingStatus,
+  MpesaLedgerStatus,
+  PaymentClaimStatus,
+} from '@prisma/client';
 import { BookingsService } from './bookings.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 describe('BookingsService', () => {
   let service: BookingsService;
 
+  const prismaMock = {
+    booking: {
+      findUnique: jest.fn(),
+      update: jest.fn(),
+      updateMany: jest.fn(),
+    },
+    paymentClaim: {
+      create: jest.fn(),
+      findFirst: jest.fn(),
+    },
+    mpesaLedgerTransaction: {
+      findUnique: jest.fn(),
+      update: jest.fn(),
+    },
+    payment: {
+      upsert: jest.fn(),
+    },
+    eTicket: {
+      createMany: jest.fn(),
+      findMany: jest.fn(),
+    },
+    ticketTier: {
+      update: jest.fn(),
+    },
+    $transaction: jest.fn(),
+  };
+
+  const notificationsMock = {
+    create: jest.fn(),
+  };
+
   beforeEach(async () => {
+    jest.clearAllMocks();
+
+    prismaMock.$transaction.mockImplementation(async (cb: any) =>
+      cb(prismaMock),
+    );
+
     const module: TestingModule = await Test.createTestingModule({
-      providers: [BookingsService],
+      providers: [
+        BookingsService,
+        { provide: PrismaService, useValue: prismaMock },
+        { provide: NotificationsService, useValue: notificationsMock },
+      ],
     }).compile();
 
     service = module.get<BookingsService>(BookingsService);
@@ -14,5 +63,173 @@ describe('BookingsService', () => {
 
   it('should be defined', () => {
     expect(service).toBeDefined();
+  });
+
+  it('rejects wrong Paybill/Till destination and records a REJECTED PaymentClaim', async () => {
+    prismaMock.booking.findUnique.mockResolvedValueOnce({
+      id: 'b-1',
+      attendeeId: 'u-1',
+      bookingReference: 'SHC-1234',
+      totalAmountKes: 1000,
+      status: BookingStatus.PENDING,
+      claimedReceiptCode: null,
+      event: {
+        organizer: {
+          paymentMethods: [
+            {
+              methodType: 'PAYBILL',
+              shortcode: '400200',
+              accountNumber: 'SHC-1234',
+              phoneNumber: null,
+            },
+          ],
+        },
+      },
+    });
+
+    await expect(
+      service.verifyPaymentBySms(
+        'b-1',
+        'u-1',
+        'QA12BC34DE Confirmed. Ksh1,000.00 paid to Paybill 999888. Account SHC-1234.',
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    expect(prismaMock.paymentClaim.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          bookingId: 'b-1',
+          userId: 'u-1',
+          receiptCode: 'QA12BC34DE',
+          status: PaymentClaimStatus.REJECTED,
+        }),
+      }),
+    );
+  });
+
+  it('falls back to PENDING_VERIFICATION when no ledger row exists yet', async () => {
+    const baseBooking = {
+      id: 'b-1',
+      attendeeId: 'u-1',
+      bookingReference: 'SHC-1234',
+      totalAmountKes: 1000,
+      status: BookingStatus.PENDING,
+      claimedReceiptCode: null,
+      event: {
+        organizer: {
+          paymentMethods: [
+            {
+              methodType: 'PAYBILL',
+              shortcode: '400200',
+              accountNumber: 'SHC-1234',
+              phoneNumber: null,
+            },
+          ],
+        },
+      },
+    };
+
+    prismaMock.booking.findUnique
+      .mockResolvedValueOnce(baseBooking)
+      .mockResolvedValueOnce({
+        ...baseBooking,
+        status: BookingStatus.PENDING_VERIFICATION,
+        claimedReceiptCode: 'QA12BC34DE',
+        eventId: 'e-1',
+        ticketTierId: 't-1',
+        quantity: 1,
+        occupantsCount: 1,
+        unitPriceKes: 1000,
+        expiresAt: new Date(),
+        confirmedAt: null,
+        cancelledAt: null,
+        cancellationReason: null,
+        createdAt: new Date(),
+        attendee: {
+          id: 'u-1',
+          fullName: 'Test',
+          email: 't@example.com',
+          phone: null,
+        },
+        event: {
+          id: 'e-1',
+          title: 'Test Event',
+          slug: 'test',
+          venueName: 'Venue',
+          county: 'Nairobi',
+          startsAt: new Date(),
+          endsAt: new Date(Date.now() + 86400000),
+          coverImageUrl: null,
+          address: null,
+          organizer: {
+            id: 'o-1',
+            userId: 'u-2',
+            businessName: 'Org',
+            paymentMethods: [],
+          },
+        },
+        ticketTier: {
+          id: 't-1',
+          name: 'Regular',
+          priceKes: 1000,
+          isGroupSubgroup: false,
+          groupCategory: null,
+          occupantsPerUnit: 1,
+          pricingMode: 'PER_PERSON',
+        },
+        payments: [],
+        eTickets: [],
+      });
+
+    prismaMock.paymentClaim.findFirst.mockResolvedValueOnce(null);
+    prismaMock.mpesaLedgerTransaction.findUnique.mockResolvedValueOnce(null);
+
+    const res = await service.verifyPaymentBySms(
+      'b-1',
+      'u-1',
+      'QA12BC34DE Confirmed. Ksh1,000.00 paid to Paybill 400200. Account SHC-1234.',
+    );
+
+    expect(res.status).toBe(BookingStatus.PENDING_VERIFICATION);
+    expect(prismaMock.booking.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: BookingStatus.PENDING_VERIFICATION,
+          claimedReceiptCode: 'QA12BC34DE',
+        }),
+      }),
+    );
+  });
+
+  it('rejects reuse when ledger receipt is already claimed by another booking', async () => {
+    prismaMock.booking.findUnique.mockResolvedValueOnce({
+      id: 'b-2',
+      attendeeId: 'u-2',
+      bookingReference: 'SHC-9999',
+      totalAmountKes: 1000,
+      status: BookingStatus.PENDING,
+      claimedReceiptCode: null,
+      event: { organizer: { paymentMethods: [] } },
+    });
+    prismaMock.paymentClaim.findFirst.mockResolvedValueOnce(null);
+    prismaMock.mpesaLedgerTransaction.findUnique.mockResolvedValueOnce({
+      id: 'l-1',
+      receiptCode: 'QA12BC34DE',
+      amountKes: 1000,
+      shortcode: '400200',
+      accountRef: 'SHC-1234',
+      payerPhoneMasked: null,
+      transactionAt: new Date(),
+      status: MpesaLedgerStatus.ALLOCATED,
+      claimedBookingId: 'b-1',
+    });
+
+    await expect(
+      service.verifyPaymentBySms(
+        'b-2',
+        'u-2',
+        'QA12BC34DE Confirmed. Ksh1,000.00.',
+      ),
+    ).rejects.toThrow(ConflictException);
   });
 });

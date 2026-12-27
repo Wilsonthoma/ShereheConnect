@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
@@ -62,8 +63,25 @@ export class PaymentsController {
   handleStkCallback(
     @Body() payload: any,
     @Query('token') token?: string,
+    @Headers('x-mpesa-callback-secret') headerSecret?: string,
   ) {
-    return this.subscriptionPayments.handleStkCallback(payload, token);
+    return this.subscriptionPayments.handleStkCallback(
+      payload,
+      headerSecret || token,
+    );
+  }
+
+  @Post('mpesa/c2b/validation')
+  @HttpCode(HttpStatus.OK)
+  handleC2bValidation(
+    @Body() payload: C2bCallbackPayload,
+    @Query('token') token?: string,
+    @Headers('x-mpesa-callback-secret') headerSecret?: string,
+  ) {
+    return this.c2bTicketPayments.handleC2bValidation(
+      payload,
+      headerSecret || token,
+    );
   }
 
   @Post('mpesa/c2b/confirmation')
@@ -71,7 +89,11 @@ export class PaymentsController {
   handleC2bConfirmation(
     @Body() payload: C2bCallbackPayload,
     @Query('token') token?: string,
+    @Headers('x-mpesa-callback-secret') headerSecret?: string,
   ) {
-    return this.c2bTicketPayments.handleC2bConfirmation(payload, token);
+    return this.c2bTicketPayments.handleC2bConfirmation(
+      payload,
+      headerSecret || token,
+    );
   }
 }
