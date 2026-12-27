@@ -13,6 +13,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { Button, FullPageLoader } from '@/components/ui';
+import { AttendeePageShell } from '@/components/layout/AttendeePageShell';
 import { getToken, getUser, setAuth } from '@/lib/auth';
 import { api, ApiException } from '@/lib/api';
 import { toast } from '@/lib/toast';
@@ -49,13 +50,13 @@ const ProtectedRoute = dynamic(
   {
     ssr: false,
     loading: () => (
-      <main className="min-h-screen bg-light dark:bg-slate-950 py-10 md:py-16">
+      <div className="py-10 md:py-16">
         <div className="container-md max-w-2xl space-y-6 animate-pulse">
           <div className="h-6 w-36 rounded bg-slate-200 dark:bg-slate-800" />
           <div className="h-9 w-48 rounded bg-slate-200 dark:bg-slate-800" />
           <div className="h-72 rounded-2xl bg-slate-200 dark:bg-slate-800" />
         </div>
-      </main>
+      </div>
     ),
   },
 );
@@ -301,8 +302,8 @@ function ProfileContent() {
   }
 
   return (
-    <main className="min-h-screen bg-light dark:bg-slate-950 py-10 md:py-16 transition-colors">
-      <div className="container-md max-w-2xl">
+    <AttendeePageShell maxWidthClass="max-w-2xl">
+      <div className="py-4 md:py-6">
         <Link
           href="/dashboard"
           className="inline-flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400 hover:text-gold transition-colors mb-6"
@@ -337,7 +338,7 @@ function ProfileContent() {
           }}
         />
       </div>
-    </main>
+    </AttendeePageShell>
   );
 }
 

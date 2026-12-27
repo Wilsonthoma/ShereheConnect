@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Button } from '@/components/ui';
+import { AttendeePageShell } from '@/components/layout/AttendeePageShell';
 import {
   bookingsApi,
   type BookingRecord,
@@ -313,13 +314,11 @@ export default function BookingsPage() {
   }
 
   return (
-    <main className="min-h-screen bg-slate-50 dark:bg-[#2B2B2B] transition-colors">
-      <div className="container-fluid py-8 space-y-6">
+    <AttendeePageShell>
+      <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1
-              className="text-3xl sm:text-4xl text-slate-900 dark:text-white"
-            >
+            <h1 className="text-3xl sm:text-4xl font-bold text-slate-900 dark:text-white">
               {t('bookings.title')}
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
@@ -389,6 +388,6 @@ export default function BookingsPage() {
           </div>
         )}
       </div>
-    </main>
+    </AttendeePageShell>
   );
 }

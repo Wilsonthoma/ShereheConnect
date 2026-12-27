@@ -5,9 +5,10 @@ import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { Button } from '@/components/ui';
+import { AttendeePageShell } from '@/components/layout/AttendeePageShell';
 import { bookingsApi, type BookingRecord } from '@/lib/bookingsApi';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
-import { CheckCircle2, Loader2, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
 import { toast } from '@/lib/toast';
 
 type NormalizedPaymentMethodType = 'PAYBILL' | 'TILL' | 'PHONE';
@@ -143,10 +144,21 @@ function formatCountdown(remainingMs: number): string {
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
+function isUnauthorizedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { status?: number; message?: string };
+  if (record.status === 401) return true;
+  const msg = (record.message || '').toLowerCase();
+  return msg.includes('unauthorized') || msg.includes('401');
+}
+
 interface SmsVerificationCardProps {
   smsText: string;
   verifying: boolean;
+  refreshing: boolean;
+  syncError: string | null;
   errorMsg: string | null;
+  onRefreshStatus: () => void;
   onSmsChange: (value: string) => void;
   onSubmit: (e: React.FormEvent) => void;
 }
@@ -154,29 +166,54 @@ interface SmsVerificationCardProps {
 function MpesaSmsVerificationCardImpl({
   smsText,
   verifying,
+  refreshing,
+  syncError,
   errorMsg,
+  onRefreshStatus,
   onSmsChange,
   onSubmit,
 }: SmsVerificationCardProps) {
   return (
     <div className="bg-white dark:bg-[#3A3A3A] border border-slate-200 dark:border-slate-700 rounded-2xl p-5 space-y-4">
-      <div>
-        <h3 className="font-bold text-slate-900 dark:text-white">
-          Paste M-Pesa Confirmation SMS
-        </h3>
-        <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-          After paying on your phone, copy the M-Pesa confirmation message and
-          paste it below to extract and verify your payment.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="font-bold text-slate-900 dark:text-white">
+            Paste M-Pesa Confirmation SMS
+          </h3>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            Paste your M-Pesa confirmation message and verify immediately. You
+            can also refresh status anytime until payment is confirmed.
+          </p>
+        </div>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          isLoading={refreshing}
+          disabled={refreshing || verifying}
+          onClick={onRefreshStatus}
+          className="gap-1.5 rounded-xl shrink-0"
+        >
+          {!refreshing && <RefreshCw className="w-3.5 h-3.5" />}
+          {refreshing ? 'Refreshing...' : 'Refresh Status'}
+        </Button>
       </div>
+
+      {syncError && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+          {syncError}
+        </div>
+      )}
 
       <form onSubmit={onSubmit} className="space-y-4">
         <textarea
           rows={3}
           value={smsText}
+          disabled={verifying}
           onChange={(e) => onSmsChange(e.target.value)}
           placeholder="Paste your M-Pesa confirmation SMS here..."
-          className="w-full rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-[#2B2B2B] p-3 text-sm text-slate-900 dark:text-white focus:border-[#29ABE2] focus:outline-none resize-none"
+          className="w-full rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-[#2B2B2B] p-3 text-sm text-slate-900 dark:text-white focus:border-[#29ABE2] focus:outline-none resize-none disabled:opacity-60"
           required
         />
 
@@ -224,7 +261,9 @@ export default function BookingPaymentPage() {
 
   const [booking, setBooking] = useState<BookingWithPayment | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const [smsText, setSmsText] = useState('');
@@ -237,6 +276,7 @@ export default function BookingPaymentPage() {
 
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const copyTimeoutRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   const numberFormatter = useMemo(
     () => new Intl.NumberFormat(localeTag),
@@ -248,7 +288,9 @@ export default function BookingPaymentPage() {
   );
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimeoutRef.current !== null) {
         window.clearTimeout(copyTimeoutRef.current);
       }
@@ -263,7 +305,9 @@ export default function BookingPaymentPage() {
         window.clearTimeout(copyTimeoutRef.current);
       }
       copyTimeoutRef.current = window.setTimeout(() => {
-        setCopiedField((prev) => (prev === key ? null : prev));
+        if (mountedRef.current) {
+          setCopiedField((prev) => (prev === key ? null : prev));
+        }
       }, 2000);
     } catch {
       // Clipboard access denied or unavailable
@@ -271,30 +315,36 @@ export default function BookingPaymentPage() {
   }, []);
 
   const fetchLatestBooking = useCallback(
-    async (silent = false) => {
+    async (mode: 'initial' | 'poll' | 'manual') => {
       if (!bookingId) return null;
       try {
         const latest = (await bookingsApi.getBookingById(
           bookingId,
         )) as BookingWithPayment;
+        if (!mountedRef.current) return null;
         setBooking(latest);
         setError(null);
+        setSyncError(null);
         return latest;
       } catch (err) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : 'Failed to load booking payment details.';
-        if (
-          msg.toLowerCase().includes('unauthorized') ||
-          msg.toLowerCase().includes('401')
-        ) {
+        if (!mountedRef.current) return null;
+        if (isUnauthorizedError(err)) {
           router.replace(
             `/login?next=${encodeURIComponent(`/bookings/${bookingId}/pay`)}`,
           );
           return null;
         }
-        if (!silent) setError(msg);
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Unable to sync booking status right now.';
+        if (mode === 'initial') {
+          setError(msg);
+        } else {
+          setSyncError(
+            'Could not refresh booking status. You can still paste and verify your M-Pesa SMS.',
+          );
+        }
         return null;
       }
     },
@@ -302,20 +352,27 @@ export default function BookingPaymentPage() {
   );
 
   useEffect(() => {
-    let active = true;
     setLoading(true);
-    fetchLatestBooking(false).finally(() => {
-      if (active) setLoading(false);
+    void fetchLatestBooking('initial').finally(() => {
+      if (mountedRef.current) setLoading(false);
     });
-    return () => {
-      active = false;
-    };
   }, [fetchLatestBooking]);
 
+  const handleManualRefresh = useCallback(async () => {
+    if (refreshing || verifying || success) return;
+    setRefreshing(true);
+    try {
+      await fetchLatestBooking('manual');
+    } finally {
+      if (mountedRef.current) setRefreshing(false);
+    }
+  }, [fetchLatestBooking, refreshing, verifying, success]);
+
   useEffect(() => {
+    if (success) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [success]);
 
   const holdDeadlineMs = useMemo(() => {
     const createdMs = booking?.createdAt
@@ -337,7 +394,7 @@ export default function BookingPaymentPage() {
     booking?.status === 'CANCELLED' ||
     (booking?.status === 'PENDING' && remainingMs <= 0);
 
-  // Poll when tab is visible; pause when hidden; redirect to /tickets on confirmation
+  // Poll while payment is unconfirmed and tab is visible; stop once confirmed
   useEffect(() => {
     if (!booking || success) return;
     if (booking.status === 'CONFIRMED') {
@@ -347,13 +404,13 @@ export default function BookingPaymentPage() {
       }, 1500);
       return () => window.clearTimeout(timer);
     }
-    if (isHoldExpired) return;
+    if (isHoldExpired || verifying) return;
 
     let intervalId: number | null = null;
 
     const pollOnce = async () => {
-      if (document.visibilityState === 'hidden') return;
-      const updated = await fetchLatestBooking(true);
+      if (document.visibilityState === 'hidden' || verifying) return;
+      const updated = await fetchLatestBooking('poll');
       if (updated?.status === 'CONFIRMED') {
         if (intervalId !== null) {
           window.clearInterval(intervalId);
@@ -397,16 +454,17 @@ export default function BookingPaymentPage() {
       stopPolling();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [booking, bookingId, isHoldExpired, fetchLatestBooking, router, success]);
+  }, [booking, bookingId, isHoldExpired, verifying, fetchLatestBooking, router, success]);
 
   const handleVerifySms = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!smsText.trim() || isHoldExpired) return;
+    if (!smsText.trim() || verifying || success) return;
     setVerifying(true);
     setErrorMsg(null);
 
     try {
       const res = await bookingsApi.verifyMpesaSms(bookingId, smsText);
+      if (!mountedRef.current) return;
       const nextMsg =
         res.message ||
         'Transaction & booking complete — proceed to your tickets page.';
@@ -419,13 +477,14 @@ export default function BookingPaymentPage() {
         );
       }, 1500);
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const message =
         err instanceof Error
           ? err.message
           : 'Failed to verify M-Pesa message. Please check the text and try again.';
       setErrorMsg(message);
     } finally {
-      setVerifying(false);
+      if (mountedRef.current) setVerifying(false);
     }
   };
 
@@ -442,31 +501,42 @@ export default function BookingPaymentPage() {
 
   if (loading) {
     return (
-      <main className="min-h-screen bg-slate-50 dark:bg-[#2B2B2B] py-10 transition-colors">
-        <div className="container-fluid max-w-2xl">
-          <p className="text-sm text-slate-500 dark:text-slate-400">
-            Loading payment instructions...
-          </p>
-        </div>
-      </main>
+      <AttendeePageShell maxWidthClass="max-w-2xl">
+        <p className="text-sm text-slate-500 dark:text-slate-400">
+          Loading payment instructions...
+        </p>
+      </AttendeePageShell>
     );
   }
 
   if (error || !booking) {
     return (
-      <main className="min-h-screen bg-slate-50 dark:bg-[#2B2B2B] py-10 space-y-4 transition-colors">
-        <div className="container-fluid max-w-2xl space-y-4">
+      <AttendeePageShell maxWidthClass="max-w-2xl">
+        <div className="space-y-4">
           <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-4 text-sm text-red-600 dark:text-red-400">
             {error || 'Booking not found.'}
           </div>
-          <Link
-            href="/events"
-            className="inline-block text-sm font-semibold text-[#29ABE2] hover:text-[#1A8CC4]"
-          >
-            Back to events
-          </Link>
+          <div className="flex items-center gap-4">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleManualRefresh}
+              isLoading={refreshing}
+              className="gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Retry
+            </Button>
+            <Link
+              href="/events"
+              className="text-sm font-semibold text-[#29ABE2] hover:text-[#1A8CC4]"
+            >
+              Back to events
+            </Link>
+          </div>
         </div>
-      </main>
+      </AttendeePageShell>
     );
   }
 
@@ -476,34 +546,34 @@ export default function BookingPaymentPage() {
 
   if (success) {
     return (
-      <main className="min-h-screen bg-slate-50 dark:bg-[#2B2B2B] py-12 px-4 transition-colors flex justify-center items-center">
-        <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-2xl p-8 text-center space-y-4 max-w-md w-full">
-          <div className="w-16 h-16 bg-emerald-100 dark:bg-emerald-900/50 rounded-full flex items-center justify-center mx-auto">
-            <CheckCircle2 className="w-8 h-8 text-emerald-600 dark:text-emerald-400" />
+      <AttendeePageShell maxWidthClass="max-w-md">
+        <div className="py-8 flex justify-center items-center">
+          <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-2xl p-8 text-center space-y-4 w-full">
+            <div className="w-16 h-16 bg-emerald-100 dark:bg-emerald-900/50 rounded-full flex items-center justify-center mx-auto">
+              <CheckCircle2 className="w-8 h-8 text-emerald-600 dark:text-emerald-400" />
+            </div>
+            <h2 className="text-xl font-bold text-emerald-900 dark:text-emerald-100">
+              Transaction &amp; Booking Complete
+            </h2>
+            <p className="text-sm text-emerald-700 dark:text-emerald-300">
+              {successMessage}
+            </p>
+            <Loader2 className="w-6 h-6 animate-spin mx-auto text-emerald-600" />
           </div>
-          <h2 className="text-xl font-bold text-emerald-900 dark:text-emerald-100">
-            Transaction &amp; Booking Complete
-          </h2>
-          <p className="text-sm text-emerald-700 dark:text-emerald-300">
-            {successMessage}
-          </p>
-          <Loader2 className="w-6 h-6 animate-spin mx-auto text-emerald-600" />
         </div>
-      </main>
+      </AttendeePageShell>
     );
   }
 
   return (
-    <main className="min-h-screen bg-slate-50 dark:bg-[#2B2B2B] py-8 transition-colors">
-      <div className="container-fluid max-w-2xl space-y-6">
+    <AttendeePageShell maxWidthClass="max-w-2xl">
+      <div className="space-y-6">
         <div className="flex items-center justify-between gap-4">
           <div>
             <p className="text-xs font-semibold uppercase tracking-wider text-[#1A8CC4] dark:text-[#29ABE2]">
               Complete Ticket Payment
             </p>
-            <h1
-              className="text-3xl text-slate-900 dark:text-white"
-            >
+            <h1 className="text-3xl font-bold text-slate-900 dark:text-white">
               {booking.event?.title || 'Event Ticket Payment'}
             </h1>
           </div>
@@ -511,7 +581,7 @@ export default function BookingPaymentPage() {
             href={backToEventHref}
             className="text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-[#29ABE2]"
           >
-            ← Back to event
+            Back to event
           </Link>
         </div>
 
@@ -532,7 +602,7 @@ export default function BookingPaymentPage() {
               </p>
               {isHoldExpired ? (
                 <span className="mt-1 inline-block rounded-full bg-red-500/15 px-3 py-1 text-xs font-bold text-red-600 dark:text-red-400">
-                  Expired • Hold Released
+                  Expired · Hold Released
                 </span>
               ) : (
                 <span className="mt-1 inline-block font-mono text-lg font-bold text-amber-600 dark:text-amber-400">
@@ -681,7 +751,10 @@ export default function BookingPaymentPage() {
               <MpesaSmsVerificationCard
                 smsText={smsText}
                 verifying={verifying}
+                refreshing={refreshing}
+                syncError={syncError}
                 errorMsg={errorMsg}
+                onRefreshStatus={handleManualRefresh}
                 onSmsChange={handleSmsChange}
                 onSubmit={handleVerifySms}
               />
@@ -689,6 +762,6 @@ export default function BookingPaymentPage() {
           )}
         </section>
       </div>
-    </main>
+    </AttendeePageShell>
   );
 }

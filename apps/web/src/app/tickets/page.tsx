@@ -10,6 +10,7 @@ import {
 } from '@/lib/bookingsApi';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
 import { Button } from '@/components/ui';
+import { AttendeePageShell } from '@/components/layout/AttendeePageShell';
 
 export interface TicketPassEntry {
   booking: BookingRecord;
@@ -366,12 +367,10 @@ export default function TicketsPage() {
   const activeTicketCode = selectedEntry?.ticket.ticketCode ?? '';
 
   return (
-    <main className="min-h-screen bg-slate-50 dark:bg-[#2B2B2B] transition-colors">
-      <div className="container-fluid py-8 space-y-6">
+    <AttendeePageShell>
+      <div className="space-y-6">
         <div>
-          <h1
-            className="text-3xl sm:text-4xl text-slate-900 dark:text-white"
-          >
+          <h1 className="text-3xl sm:text-4xl font-bold text-slate-900 dark:text-white">
             {t('tickets.title')}
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
@@ -422,6 +421,6 @@ export default function TicketsPage() {
           </div>
         )}
       </div>
-    </main>
+    </AttendeePageShell>
   );
 }

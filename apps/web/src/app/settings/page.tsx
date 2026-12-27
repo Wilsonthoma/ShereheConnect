@@ -13,6 +13,7 @@ import {
   LogOut,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
 } from 'lucide-react';
 import { getToken, clearAuth, getUser } from '@/lib/auth';
 import { api, ApiException } from '@/lib/api';
@@ -43,13 +44,13 @@ const ProtectedRoute = dynamic(
   {
     ssr: false,
     loading: () => (
-      <main className="min-h-screen bg-light dark:bg-slate-950 py-10 md:py-16">
+      <div className="py-10 md:py-16">
         <div className="container-md max-w-2xl space-y-6 animate-pulse">
           <div className="h-6 w-36 rounded bg-slate-200 dark:bg-slate-800" />
           <div className="h-9 w-48 rounded bg-slate-200 dark:bg-slate-800" />
           <div className="h-72 rounded-2xl bg-slate-200 dark:bg-slate-800" />
         </div>
-      </main>
+      </div>
     ),
   },
 );
@@ -114,15 +115,17 @@ function AccountInfoSectionImpl({
           <span className="text-slate-500 dark:text-slate-400">
             {tr('settings.accountInfo.emailVerified', 'Email verified')}
           </span>
-          <span
-            className={`font-medium ${
-              user?.emailVerified ? 'text-emerald-500' : 'text-amber-500'
-            }`}
-          >
-            {user?.emailVerified
-              ? tr('settings.accountInfo.verified', '✓ Yes')
-              : tr('settings.accountInfo.notVerified', '⚠ Not verified')}
-          </span>
+          {user?.emailVerified ? (
+            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-500">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{tr('settings.accountInfo.verified', 'Yes')}</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 font-medium text-amber-500">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{tr('settings.accountInfo.notVerified', 'Not verified')}</span>
+            </span>
+          )}
         </div>
       </div>
 
@@ -130,7 +133,7 @@ function AccountInfoSectionImpl({
         href="/profile"
         className="mt-6 inline-flex text-sm text-gold hover:text-orange font-semibold transition-colors"
       >
-        {tr('settings.accountInfo.editProfile', 'Edit profile →')}
+        {tr('settings.accountInfo.editProfile', 'Edit profile')}
       </Link>
     </div>
   );
@@ -254,9 +257,8 @@ function SettingsContent() {
   };
 
   return (
-    <main className="min-h-screen bg-light dark:bg-slate-950 py-10 md:py-16 transition-colors">
+    <div className="py-10 md:py-16">
       <div className="container-md max-w-2xl">
-        {/* Back link */}
         <Link
           href="/dashboard"
           className="inline-flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400 hover:text-gold transition-colors mb-6"
@@ -265,7 +267,6 @@ function SettingsContent() {
           <span>{tr('settings.backToDashboard', 'Back to dashboard')}</span>
         </Link>
 
-        {/* Header */}
         <h1 className="heading-display heading-md text-brand-gradient mb-3">
           {tr('settings.title', 'Settings')}
         </h1>
@@ -276,9 +277,6 @@ function SettingsContent() {
           )}
         </p>
 
-        {/* ============================================
-            CHANGE PASSWORD
-        ============================================ */}
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 md:p-8 mb-6 transition-colors">
           <div className="flex items-center gap-3 mb-6">
             <div className="w-10 h-10 rounded-xl bg-brand-gradient flex items-center justify-center shadow-md">
@@ -365,14 +363,8 @@ function SettingsContent() {
           </form>
         </div>
 
-        {/* ============================================
-            ACCOUNT INFO
-        ============================================ */}
         <AccountInfoSection user={user} />
 
-        {/* ============================================
-            SIGN OUT
-        ============================================ */}
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-red-500/20 p-6 md:p-8 transition-colors">
           <div className="flex items-center gap-3 mb-6">
             <div className="w-10 h-10 rounded-xl bg-red-500/10 flex items-center justify-center">
@@ -403,13 +395,10 @@ function SettingsContent() {
           </Button>
         </div>
       </div>
-    </main>
+    </div>
   );
 }
 
-/* ============================================
-   PasswordField
-   ============================================ */
 function PasswordField({
   label,
   value,
