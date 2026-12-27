@@ -6,7 +6,6 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { timingSafeEqual } from 'crypto';
 import {
   BookingStatus,
   MpesaLedgerStatus,
@@ -17,18 +16,25 @@ import {
   PaymentType,
   Prisma,
 } from '@prisma/client';
+import { timingSafeEqual } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
-import { BookingsService } from '../bookings/bookings.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { BookingsService } from '../bookings/bookings.service';
 
 export interface C2bCallbackPayload {
+  TransactionType?: string;
   TransID?: string;
-  TransAmount?: string | number;
-  BillRefNumber?: string;
-  BusinessShortCode?: string;
   TransTime?: string;
+  TransAmount?: string | number;
+  BusinessShortCode?: string;
+  BillRefNumber?: string;
+  InvoiceNumber?: string;
+  OrgAccountBalance?: string;
+  ThirdPartyTransID?: string;
   MSISDN?: string;
-  [key: string]: unknown;
+  FirstName?: string;
+  MiddleName?: string;
+  LastName?: string;
 }
 
 const BOOKING_MATCH_SELECT = {
@@ -47,7 +53,10 @@ const BOOKING_MATCH_SELECT = {
         select: {
           paymentMethods: {
             where: { isActive: true },
-            orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+            orderBy: [
+              { isDefault: 'desc' as const },
+              { createdAt: 'asc' as const },
+            ],
             select: {
               methodType: true,
               shortcode: true,
@@ -59,7 +68,7 @@ const BOOKING_MATCH_SELECT = {
       },
     },
   },
-} as const;
+} satisfies Prisma.BookingSelect;
 
 @Injectable()
 export class C2bTicketPaymentService {
@@ -67,118 +76,100 @@ export class C2bTicketPaymentService {
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly bookingsService: BookingsService,
-    private readonly notifications: NotificationsService,
     private readonly config: ConfigService,
+    private readonly notifications: NotificationsService,
+    private readonly bookingsService: BookingsService,
   ) {}
 
-  private assertCallbackSecret(callbackSecret?: string): void {
-    const expectedSecret = this.config.get<string>('MPESA_CALLBACK_SECRET');
-    if (!expectedSecret) return;
+  verifyCallbackSecret(
+    providedHeader?: string,
+    providedQueryToken?: string,
+  ): void {
+    const expected = this.config.get<string>('MPESA_CALLBACK_SECRET')?.trim();
+    if (!expected) return;
 
-    const actual = Buffer.from(callbackSecret ?? '', 'utf8');
-    const expected = Buffer.from(expectedSecret, 'utf8');
-    if (
-      actual.length !== expected.length ||
-      !timingSafeEqual(actual, expected)
-    ) {
-      this.logger.warn('Rejected C2B callback with invalid secret token.');
-      throw new UnauthorizedException('Invalid callback signature.');
+    const candidate = (providedHeader || providedQueryToken || '').trim();
+    if (!candidate) {
+      throw new UnauthorizedException('Missing callback authentication token');
+    }
+
+    const a = Buffer.from(candidate, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      throw new UnauthorizedException('Invalid callback authentication token');
     }
   }
 
-  private normalizePhone(raw?: string | null): string | null {
-    if (!raw) return null;
-    const digits = raw.replace(/\D/g, '');
-    if (/^254[17]\d{8}$/.test(digits)) return digits;
-    if (/^0[17]\d{8}$/.test(digits)) return `254${digits.slice(1)}`;
-    if (/^[17]\d{8}$/.test(digits)) return `254${digits}`;
-    return null;
-  }
-
-  private maskPhone(normalized?: string | null): string | null {
-    if (!normalized) return null;
-    if (normalized.length < 7) return normalized;
-    return `${normalized.slice(0, 5)}***${normalized.slice(-3)}`;
+  private normalizeDigits(raw?: string | null): string {
+    return (raw ?? '').replace(/\D/g, '');
   }
 
   private normalizeRef(raw?: string | null): string {
     return (raw ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   }
 
-  private parseDarajaTimestamp(
-    raw?: unknown,
-    fallback: Date = new Date(),
-  ): Date {
-    const digits = String(raw ?? '').replace(/\D/g, '');
-    if (digits.length === 14) {
-      const year = Number(digits.slice(0, 4));
-      const month = Number(digits.slice(4, 6)) - 1;
-      const day = Number(digits.slice(6, 8));
-      const hour = Number(digits.slice(8, 10));
-      const minute = Number(digits.slice(10, 12));
-      const second = Number(digits.slice(12, 14));
-      const parsed = new Date(
-        Date.UTC(year, month, day, hour - 3, minute, second),
-      );
-      if (!Number.isNaN(parsed.getTime())) return parsed;
+  private parseAmountKes(raw?: string | number | null): number {
+    if (typeof raw === 'number') {
+      return Number.isFinite(raw) ? Math.round(raw) : 0;
     }
-    return fallback;
+    if (!raw) return 0;
+    const cleaned = String(raw).replace(/,/g, '').trim();
+    const parsed = Number.parseFloat(cleaned);
+    return Number.isFinite(parsed) ? Math.round(parsed) : 0;
   }
 
-  private async resolveBookingForCallback(
-    bookingReference: string,
-    receiptCode: string,
-  ) {
-    if (bookingReference) {
-      const byRef = await this.prisma.booking.findUnique({
-        where: { bookingReference },
-        select: BOOKING_MATCH_SELECT,
-      });
-      if (byRef) return byRef;
-    }
+  private parseMpesaTransTime(raw?: string): Date | null {
+    if (!raw) return null;
+    const digits = raw.replace(/\D/g, '');
+    const match = digits.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/);
+    if (!match) return null;
+    const [, year, month, day, hour, minute, second] = match;
+    const parsed = new Date(
+      Date.UTC(
+        Number(year),
+        Number(month) - 1,
+        Number(day),
+        Number(hour),
+        Number(minute),
+        Number(second),
+      ),
+    );
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  private maskPhone(raw?: string | null): string | null {
+    const digits = this.normalizeDigits(raw);
+    if (!digits) return null;
+    if (digits.length <= 6) return digits;
+    return `${digits.slice(0, 5)}***${digits.slice(-3)}`;
+  }
+
+  private async findMatchingBooking(billRef?: string | null) {
+    const normalized = this.normalizeRef(billRef);
+    if (!normalized) return null;
+
+    const byRef = await this.prisma.booking.findFirst({
+      where: { bookingReference: { equals: normalized, mode: 'insensitive' } },
+      select: BOOKING_MATCH_SELECT,
+    });
+    if (byRef) return byRef;
 
     return this.prisma.booking.findFirst({
-      where: {
-        claimedReceiptCode: receiptCode,
-        status: {
-          in: [
-            BookingStatus.PENDING_VERIFICATION,
-            BookingStatus.PENDING,
-            BookingStatus.PAYMENT_RECEIVED,
-            BookingStatus.CONFIRMED,
-          ],
-        },
-      },
+      where: { claimedReceiptCode: { equals: normalized, mode: 'insensitive' } },
       select: BOOKING_MATCH_SELECT,
     });
   }
 
-  async handleC2bValidation(
-    payload: C2bCallbackPayload,
-    callbackSecret?: string,
-  ) {
-    this.assertCallbackSecret(callbackSecret);
-
-    const bookingReference = String(payload?.BillRefNumber ?? '').trim();
-    const amountKes = Math.round(Number(payload?.TransAmount ?? 0));
-
-    if (!bookingReference) {
-      return { ResultCode: 0, ResultDesc: 'Accepted' };
-    }
-
-    const booking = await this.prisma.booking.findUnique({
-      where: { bookingReference },
-      select: {
-        id: true,
-        status: true,
-        expiresAt: true,
-        totalAmountKes: true,
-      },
-    });
+  async handleValidation(payload: C2bCallbackPayload) {
+    const billRef = (payload.BillRefNumber || payload.InvoiceNumber || '').trim();
+    const amountKes = this.parseAmountKes(payload.TransAmount);
+    const booking = await this.findMatchingBooking(billRef);
 
     if (!booking) {
-      return { ResultCode: 0, ResultDesc: 'Accepted' };
+      return {
+        ResultCode: '0',
+        ResultDesc: 'Accepted for ledger recording',
+      };
     }
 
     if (
@@ -187,307 +178,279 @@ export class C2bTicketPaymentService {
     ) {
       return {
         ResultCode: 'C2B00016',
-        ResultDesc: 'Booking is no longer active',
+        ResultDesc: `Booking ${booking.bookingReference} is ${booking.status}`,
       };
     }
 
     if (amountKes > 0 && amountKes < booking.totalAmountKes) {
-      this.logger.warn(
-        `C2B validation underpayment for ${bookingReference}: ${amountKes} < ${booking.totalAmountKes}`,
-      );
+      return {
+        ResultCode: 'C2B00013',
+        ResultDesc: `Amount KES ${amountKes} is less than booking total KES ${booking.totalAmountKes}`,
+      };
     }
 
-    return { ResultCode: 0, ResultDesc: 'Accepted' };
+    const methods = booking.event.organizer?.paymentMethods ?? [];
+    const incomingCode = this.normalizeDigits(payload.BusinessShortCode);
+    if (methods.length > 0 && incomingCode) {
+      const matched = methods.some((m) => {
+        if (
+          m.methodType === PaymentMethodType.TILL ||
+          m.methodType === PaymentMethodType.PAYBILL
+        ) {
+          return this.normalizeDigits(m.shortcode) === incomingCode;
+        }
+        return this.normalizeDigits(m.phoneNumber || m.shortcode) === incomingCode;
+      });
+      if (!matched) {
+        return {
+          ResultCode: 'C2B00014',
+          ResultDesc: 'Shortcode does not match organizer payment method',
+        };
+      }
+    }
+
+    return {
+      ResultCode: '0',
+      ResultDesc: 'Accepted',
+    };
   }
 
-  async handleC2bConfirmation(
-    payload: C2bCallbackPayload,
-    callbackSecret?: string,
-  ) {
-    this.assertCallbackSecret(callbackSecret);
-
-    const receiptCode = String(payload?.TransID ?? '')
-      .trim()
-      .toUpperCase();
-    const bookingReference = String(payload?.BillRefNumber ?? '').trim();
-    const amountKes = Math.round(Number(payload?.TransAmount ?? 0));
-    const normalizedPhone = this.normalizePhone(
-      payload?.MSISDN ? String(payload.MSISDN) : null,
-    );
-    const payerPhoneMasked = this.maskPhone(normalizedPhone);
-    const shortcode =
-      String(payload?.BusinessShortCode ?? '').replace(/\D/g, '') ||
-      normalizedPhone ||
-      'UNKNOWN';
-
+  async handleConfirmation(payload: C2bCallbackPayload) {
+    const receiptCode = (payload.TransID || '').trim().toUpperCase();
     if (!receiptCode) {
-      throw new BadRequestException('Missing M-Pesa receipt number (TransID).');
+      throw new BadRequestException('TransID is required for C2B confirmation');
     }
 
+    const shortcode = this.normalizeDigits(payload.BusinessShortCode) || 'UNKNOWN';
+    const accountRef =
+      (payload.BillRefNumber || payload.InvoiceNumber || '').trim() || null;
+    const amountKes = this.parseAmountKes(payload.TransAmount);
+    const payerPhoneMasked = this.maskPhone(payload.MSISDN);
     const now = new Date();
-    const transactionAt = this.parseDarajaTimestamp(payload?.TransTime, now);
-    const rawJson = payload as Prisma.InputJsonValue;
+    const transactionAt = this.parseMpesaTransTime(payload.TransTime) ?? now;
 
-    const booking = await this.resolveBookingForCallback(
-      bookingReference,
-      receiptCode,
-    );
+    const matchedBooking = await this.findMatchingBooking(accountRef ?? receiptCode);
+    const eventTitle = matchedBooking?.event.title ?? 'event';
 
-    let mismatchReason: string | null = null;
-    if (booking) {
-      const activeMethod = booking.event.organizer?.paymentMethods?.[0];
-      if (activeMethod) {
-        const expectedCode = (
-          activeMethod.shortcode ||
-          activeMethod.phoneNumber ||
-          ''
-        ).replace(/\D/g, '');
-        if (
-          expectedCode &&
-          shortcode !== 'UNKNOWN' &&
-          expectedCode !== shortcode
-        ) {
-          mismatchReason = `RECIPIENT_MISMATCH: expected ${expectedCode}, got ${shortcode}`;
-        } else if (
-          activeMethod.methodType === PaymentMethodType.PAYBILL &&
-          activeMethod.accountNumber &&
-          bookingReference &&
-          this.normalizeRef(activeMethod.accountNumber) !==
-            this.normalizeRef(bookingReference)
-        ) {
-          mismatchReason = `ACCOUNT_MISMATCH: expected ${activeMethod.accountNumber}, got ${bookingReference}`;
+    const result = await this.prisma.$transaction(async (tx) => {
+      let ledgerTx = await tx.mpesaLedgerTransaction.findUnique({
+        where: { receiptCode },
+      });
+
+      if (!ledgerTx) {
+        try {
+          ledgerTx = await tx.mpesaLedgerTransaction.create({
+            data: {
+              receiptCode,
+              shortcode,
+              accountRef,
+              amountKes,
+              payerPhoneMasked,
+              transactionAt,
+              status: MpesaLedgerStatus.RECEIVED,
+              rawPayload: payload as unknown as Prisma.InputJsonValue,
+            },
+          });
+        } catch (err) {
+          if (
+            err instanceof Prisma.PrismaClientKnownRequestError &&
+            err.code === 'P2002'
+          ) {
+            ledgerTx = await tx.mpesaLedgerTransaction.findUnique({
+              where: { receiptCode },
+            });
+          } else {
+            throw err;
+          }
         }
+      }
+
+      if (!ledgerTx) {
+        throw new ConflictException(
+          `Unable to record ledger transaction ${receiptCode}`,
+        );
+      }
+
+      const existingClaim = await tx.paymentClaim.findFirst({
+        where: {
+          receiptCode,
+          status: {
+            in: [PaymentClaimStatus.VERIFIED, PaymentClaimStatus.PENDING_REVIEW],
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      const targetBookingId =
+        ledgerTx.claimedBookingId ??
+        existingClaim?.bookingId ??
+        matchedBooking?.id ??
+        null;
+
+      if (!targetBookingId) {
+        return {
+          status: 'RECEIVED' as const,
+          receiptCode,
+          ledgerTxId: ledgerTx.id,
+          bookingId: null,
+          eventTitle,
+          attendeeId: null,
+          bookingReference: null,
+        };
+      }
+
+      const booking = await tx.booking.findUnique({
+        where: { id: targetBookingId },
+        select: BOOKING_MATCH_SELECT,
+      });
+
+      if (!booking) {
+        return {
+          status: 'RECEIVED' as const,
+          receiptCode,
+          ledgerTxId: ledgerTx.id,
+          bookingId: null,
+          eventTitle,
+          attendeeId: null,
+          bookingReference: null,
+        };
       }
 
       if (
-        !mismatchReason &&
-        booking.status !== BookingStatus.PENDING &&
-        booking.status !== BookingStatus.PENDING_VERIFICATION &&
-        booking.status !== BookingStatus.PAYMENT_RECEIVED &&
-        booking.status !== BookingStatus.CONFIRMED
+        ledgerTx.claimedBookingId &&
+        ledgerTx.claimedBookingId !== booking.id
       ) {
-        mismatchReason = `Booking not in confirmable state (${booking.status})`;
-      } else if (
-        !mismatchReason &&
-        booking.status === BookingStatus.PENDING &&
-        booking.expiresAt <= now
-      ) {
-        mismatchReason = 'Booking hold expired before payment confirmation';
-      } else if (!mismatchReason && amountKes < booking.totalAmountKes) {
-        mismatchReason = `Expected KES ${booking.totalAmountKes}, received KES ${amountKes}`;
+        throw new ConflictException(
+          `Receipt ${receiptCode} is already allocated to another booking`,
+        );
       }
-    }
 
-    let shouldNotifyConfirmed = false;
-
-    try {
-      await this.prisma.$transaction(async (tx) => {
-        const existingLedger = await tx.mpesaLedgerTransaction.findUnique({
-          where: { receiptCode },
+      if (amountKes > 0 && amountKes < booking.totalAmountKes) {
+        await tx.mpesaLedgerTransaction.update({
+          where: { id: ledgerTx.id },
+          data: { status: MpesaLedgerStatus.DISPUTED },
         });
-
-        const canAllocateToBooking =
-          Boolean(booking) &&
-          !mismatchReason &&
-          (!existingLedger?.claimedBookingId ||
-            existingLedger.claimedBookingId === booking!.id);
-
-        const effectiveRef =
-          bookingReference || booking?.bookingReference || null;
-
-        const ledgerRow = await tx.mpesaLedgerTransaction.upsert({
-          where: { receiptCode },
-          update: {
-            amountKes: amountKes > 0 ? amountKes : undefined,
-            shortcode:
-              shortcode !== 'UNKNOWN'
-                ? shortcode
-                : (existingLedger?.shortcode ?? 'UNKNOWN'),
-            accountRef: effectiveRef ?? existingLedger?.accountRef ?? null,
-            payerPhoneMasked:
-              payerPhoneMasked ?? existingLedger?.payerPhoneMasked ?? null,
-            rawPayload: rawJson,
-            ...(canAllocateToBooking && booking
-              ? {
-                  claimedBookingId: booking.id,
-                  status: MpesaLedgerStatus.ALLOCATED,
-                }
-              : mismatchReason && booking
-                ? { status: MpesaLedgerStatus.DISPUTED }
-                : {}),
-          },
-          create: {
-            receiptCode,
-            amountKes: Math.max(0, amountKes),
-            shortcode,
-            accountRef: effectiveRef,
-            payerPhoneMasked,
-            transactionAt,
-            rawPayload: rawJson,
-            status:
-              canAllocateToBooking && booking
-                ? MpesaLedgerStatus.ALLOCATED
-                : mismatchReason && booking
-                  ? MpesaLedgerStatus.DISPUTED
-                  : MpesaLedgerStatus.RECEIVED,
-            claimedBookingId:
-              canAllocateToBooking && booking ? booking.id : null,
-          },
-        });
-
-        if (!booking) {
-          return;
-        }
-
-        if (
-          existingLedger?.claimedBookingId &&
-          existingLedger.claimedBookingId !== booking.id
-        ) {
-          this.logger.warn(
-            `Ledger receipt ${receiptCode} already claimed by booking ${existingLedger.claimedBookingId}; skipping ${booking.id}`,
-          );
-          return;
-        }
-
-        if (mismatchReason) {
-          await tx.payment.upsert({
-            where: { mpesaReceipt: receiptCode },
-            update: {
-              bookingId: booking.id,
-              amountKes,
-              status: PaymentStatus.MISMATCHED,
-              failureReason: mismatchReason,
-              rawCallbackPayload: rawJson,
-              processedAt: now,
-            },
-            create: {
-              bookingId: booking.id,
-              paymentType: PaymentType.TICKET_PAYMENT,
-              method: PaymentMethodApi.MPESA_C2B,
-              amountKes,
-              mpesaReceipt: receiptCode,
-              mpesaPhone: normalizedPhone,
-              billReference: effectiveRef,
-              status: PaymentStatus.MISMATCHED,
-              failureReason: mismatchReason,
-              rawCallbackPayload: rawJson,
-              processedAt: now,
+        if (existingClaim) {
+          await tx.paymentClaim.update({
+            where: { id: existingClaim.id },
+            data: {
+              ledgerTxId: ledgerTx.id,
+              status: PaymentClaimStatus.REJECTED,
+              mismatchReason: `LEDGER_AMOUNT_MISMATCH: expected ${booking.totalAmountKes}, got ${amountKes}`,
             },
           });
-          return;
         }
+        return {
+          status: 'DISPUTED' as const,
+          receiptCode,
+          ledgerTxId: ledgerTx.id,
+          bookingId: booking.id,
+          eventTitle: booking.event.title,
+          attendeeId: booking.attendeeId,
+          bookingReference: booking.bookingReference,
+        };
+      }
 
-        await tx.payment.upsert({
-          where: { mpesaReceipt: receiptCode },
-          update: {
-            bookingId: booking.id,
-            amountKes,
-            status: PaymentStatus.SUCCESS,
-            failureReason: null,
-            rawCallbackPayload: rawJson,
-            processedAt: now,
-          },
-          create: {
-            bookingId: booking.id,
-            paymentType: PaymentType.TICKET_PAYMENT,
-            method: PaymentMethodApi.MPESA_C2B,
-            amountKes,
-            mpesaReceipt: receiptCode,
-            mpesaPhone: normalizedPhone,
-            billReference: effectiveRef,
-            status: PaymentStatus.SUCCESS,
-            rawCallbackPayload: rawJson,
-            processedAt: now,
-          },
-        });
+      await tx.mpesaLedgerTransaction.update({
+        where: { id: ledgerTx.id },
+        data: {
+          claimedBookingId: booking.id,
+          status: MpesaLedgerStatus.ALLOCATED,
+        },
+      });
 
-        await tx.paymentClaim.updateMany({
-          where: {
-            receiptCode,
-            bookingId: booking.id,
-            status: PaymentClaimStatus.PENDING_REVIEW,
-          },
+      if (existingClaim) {
+        await tx.paymentClaim.update({
+          where: { id: existingClaim.id },
           data: {
-            ledgerTxId: ledgerRow.id,
+            ledgerTxId: ledgerTx.id,
             status: PaymentClaimStatus.VERIFIED,
             mismatchReason: null,
           },
         });
-
-        await tx.booking.update({
-          where: { id: booking.id },
+      } else {
+        await tx.paymentClaim.create({
           data: {
-            claimedReceiptCode: booking.claimedReceiptCode ?? receiptCode,
-            verificationNote: 'Confirmed via M-Pesa C2B ledger callback.',
+            bookingId: booking.id,
+            userId: booking.attendeeId,
+            ledgerTxId: ledgerTx.id,
+            receiptCode,
+            smsSha256: `c2b:${receiptCode}`,
+            status: PaymentClaimStatus.VERIFIED,
           },
         });
+      }
 
-        const wasConfirmed = booking.status === BookingStatus.CONFIRMED;
-        await this.bookingsService.confirmBookingPayment(booking.id, tx);
-
-        if (!wasConfirmed) {
-          shouldNotifyConfirmed = true;
-          await tx.auditLog.create({
-            data: {
-              userId: booking.attendeeId,
-              action: 'TICKET_PAYMENT_CONFIRMED',
-              entityType: 'Booking',
-              entityId: booking.id,
-              changes: {
-                bookingReference: booking.bookingReference,
-                amountKes,
-                mpesaReceipt: receiptCode,
-                source: 'MPESA_C2B',
-                matchedBy: bookingReference
-                  ? 'BillRefNumber'
-                  : 'claimedReceiptCode',
-              },
-            },
-          });
-        }
+      await tx.payment.upsert({
+        where: { mpesaReceipt: receiptCode },
+        update: {
+          booking: { connect: { id: booking.id } },
+          status: PaymentStatus.SUCCESS,
+          amountKes: amountKes > 0 ? amountKes : booking.totalAmountKes,
+          processedAt: now,
+        },
+        create: {
+          bookingId: booking.id,
+          paymentType: PaymentType.TICKET_PAYMENT,
+          method: PaymentMethodApi.MPESA_C2B,
+          amountKes: amountKes > 0 ? amountKes : booking.totalAmountKes,
+          mpesaReceipt: receiptCode,
+          mpesaPhone: payerPhoneMasked,
+          billReference: accountRef ?? booking.bookingReference,
+          status: PaymentStatus.SUCCESS,
+          processedAt: now,
+        },
       });
-    } catch (err: unknown) {
-      if (err instanceof ConflictException) {
-        this.logger.warn(`C2B conflict on ${receiptCode}: ${err.message}`);
-        return { ResultCode: 0, ResultDesc: 'Conflict ignored' };
-      }
-      if (
-        err instanceof Prisma.PrismaClientKnownRequestError &&
-        err.code === 'P2002'
-      ) {
-        this.logger.log(`Duplicate C2B receipt ignored: ${receiptCode}`);
-        return { ResultCode: 0, ResultDesc: 'Duplicate receipt ignored' };
-      }
-      throw err;
-    }
 
-    if (!booking) {
-      return { ResultCode: 0, ResultDesc: 'Ledger recorded (unknown booking)' };
-    }
+      await tx.booking.update({
+        where: { id: booking.id },
+        data: {
+          claimedReceiptCode: receiptCode,
+          verificationNote: 'Confirmed via M-Pesa C2B ledger callback.',
+        },
+      });
 
-    if (mismatchReason) {
-      this.logger.warn(
-        `C2B mismatch on ${booking.bookingReference} (${receiptCode}): ${mismatchReason}`,
-      );
-      return { ResultCode: 0, ResultDesc: 'Mismatch recorded' };
-    }
+      await this.bookingsService.confirmBookingPayment(booking.id, tx);
 
-    if (shouldNotifyConfirmed) {
-      await this.notifications
-        .create({
-          userId: booking.attendeeId,
-          title: 'Tickets Confirmed',
-          message: `Your payment for ${booking.event.title} (${booking.bookingReference}) is confirmed (Receipt: ${receiptCode}).`,
-          type: 'TICKET_CONFIRMED',
+      return {
+        status: 'ALLOCATED' as const,
+        receiptCode,
+        ledgerTxId: ledgerTx.id,
+        bookingId: booking.id,
+        eventTitle: booking.event.title,
+        attendeeId: booking.attendeeId,
+        bookingReference: booking.bookingReference,
+      };
+    });
+
+    if (
+      result.status === 'ALLOCATED' &&
+      result.attendeeId &&
+      result.bookingReference
+    ) {
+      try {
+        await this.notifications.create({
+          userId: result.attendeeId,
+          type: 'PAYMENT_CONFIRMED',
+          title: 'M-Pesa Payment Confirmed',
+          message: `Your payment for ${result.eventTitle} (${result.bookingReference}) is confirmed (Receipt: ${receiptCode}).`,
           metadata: {
-            bookingId: booking.id,
-            bookingReference: booking.bookingReference,
-            mpesaReceipt: receiptCode,
+            bookingId: result.bookingId,
+            bookingReference: result.bookingReference,
+            receiptCode,
           },
-        })
-        .catch(() => undefined);
+        });
+      } catch (err) {
+        this.logger.warn(
+          `Failed to emit payment notification for booking ${result.bookingId}: ${(err as Error).message}`,
+        );
+      }
     }
 
-    return { ResultCode: 0, ResultDesc: 'Success' };
+    return {
+      ResultCode: '0',
+      ResultDesc: 'Confirmation processed',
+      ...result,
+    };
   }
 }

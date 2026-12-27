@@ -1,142 +1,162 @@
-import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
+import { Test, TestingModule } from '@nestjs/testing';
 import {
   BookingStatus,
   MpesaLedgerStatus,
   PaymentClaimStatus,
 } from '@prisma/client';
-import { C2bTicketPaymentService } from './c2b-ticket-payment.service';
-import { PrismaService } from '../prisma/prisma.service';
 import { BookingsService } from '../bookings/bookings.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { C2bTicketPaymentService } from './c2b-ticket-payment.service';
 
 describe('C2bTicketPaymentService', () => {
   let service: C2bTicketPaymentService;
 
-  const prismaMock = {
-    booking: {
-      findUnique: jest.fn(),
-      findFirst: jest.fn(),
-      update: jest.fn(),
-    },
+  const txMock = {
     mpesaLedgerTransaction: {
       findUnique: jest.fn(),
-      upsert: jest.fn(),
+      create: jest.fn(),
+      update: jest.fn(),
+    },
+    paymentClaim: {
+      findFirst: jest.fn(),
+      create: jest.fn(),
+      update: jest.fn(),
+    },
+    booking: {
+      findUnique: jest.fn(),
+      update: jest.fn(),
     },
     payment: {
       upsert: jest.fn(),
     },
-    paymentClaim: {
-      updateMany: jest.fn(),
+  };
+
+  const prismaMock = {
+    booking: {
+      findFirst: jest.fn(),
+      findUnique: jest.fn(),
+      update: jest.fn(),
     },
-    auditLog: {
-      create: jest.fn(),
-    },
-    $transaction: jest.fn(),
+    $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<unknown>) =>
+      cb(txMock),
+    ),
+  };
+
+  const notificationsMock = {
+    create: jest.fn(),
   };
 
   const bookingsServiceMock = {
     confirmBookingPayment: jest.fn(),
   };
 
-  const notificationsMock = {
-    create: jest.fn().mockResolvedValue(undefined),
-  };
-
-  const configMock = {
-    get: jest.fn().mockReturnValue(undefined),
-  };
-
   beforeEach(async () => {
     jest.clearAllMocks();
-    prismaMock.$transaction.mockImplementation(async (cb: any) =>
-      cb(prismaMock),
-    );
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         C2bTicketPaymentService,
         { provide: PrismaService, useValue: prismaMock },
-        { provide: BookingsService, useValue: bookingsServiceMock },
+        {
+          provide: ConfigService,
+          useValue: {
+            get: jest.fn((key: string) =>
+              key === 'MPESA_CALLBACK_SECRET' ? 'test-secret' : undefined,
+            ),
+          },
+        },
         { provide: NotificationsService, useValue: notificationsMock },
-        { provide: ConfigService, useValue: configMock },
+        { provide: BookingsService, useValue: bookingsServiceMock },
       ],
     }).compile();
 
     service = module.get<C2bTicketPaymentService>(C2bTicketPaymentService);
   });
 
-  it('auto-confirms PENDING_VERIFICATION booking via claimedReceiptCode fallback and marks claim VERIFIED', async () => {
-    prismaMock.booking.findFirst.mockResolvedValueOnce({
-      id: 'b-1',
-      bookingReference: 'SHC-1234',
-      attendeeId: 'u-1',
+  it('records unmatched C2B confirmation as RECEIVED in ledger', async () => {
+    prismaMock.booking.findFirst.mockResolvedValue(null);
+    txMock.mpesaLedgerTransaction.findUnique.mockResolvedValue(null);
+    txMock.mpesaLedgerTransaction.create.mockResolvedValue({
+      id: 'ledger-1',
+      receiptCode: 'QA12BC34DE',
+      claimedBookingId: null,
+      status: MpesaLedgerStatus.RECEIVED,
+    });
+    txMock.paymentClaim.findFirst.mockResolvedValue(null);
+
+    const res = await service.handleConfirmation({
+      TransID: 'QA12BC34DE',
+      TransTime: '20261227172400',
+      TransAmount: '1000.00',
+      BusinessShortCode: '174379',
+      BillRefNumber: 'UNKNOWN-REF',
+      MSISDN: '254700000000',
+    });
+
+    expect(res.status).toBe('RECEIVED');
+    expect(bookingsServiceMock.confirmBookingPayment).not.toHaveBeenCalled();
+  });
+
+  it('allocates ledger row, verifies pending claim, and confirms booking', async () => {
+    const bookingRecord = {
+      id: 'booking-1',
+      bookingReference: 'SHC-1001',
+      attendeeId: 'user-1',
       totalAmountKes: 1000,
       status: BookingStatus.PENDING_VERIFICATION,
-      expiresAt: new Date(Date.now() - 60_000),
+      expiresAt: new Date(Date.now() + 60_000),
       claimedReceiptCode: 'QA12BC34DE',
       event: {
-        id: 'e-1',
-        title: 'Concert',
-        organizer: { paymentMethods: [] },
+        id: 'event-1',
+        title: 'Launch Night',
+        organizer: {
+          paymentMethods: [],
+        },
       },
-    });
-    prismaMock.mpesaLedgerTransaction.findUnique.mockResolvedValueOnce(null);
-    prismaMock.mpesaLedgerTransaction.upsert.mockResolvedValueOnce({
-      id: 'l-1',
+    };
+
+    prismaMock.booking.findFirst.mockResolvedValue(bookingRecord);
+    txMock.mpesaLedgerTransaction.findUnique.mockResolvedValue(null);
+    txMock.mpesaLedgerTransaction.create.mockResolvedValue({
+      id: 'ledger-2',
       receiptCode: 'QA12BC34DE',
-      status: MpesaLedgerStatus.ALLOCATED,
+      claimedBookingId: null,
+      status: MpesaLedgerStatus.RECEIVED,
     });
+    txMock.paymentClaim.findFirst.mockResolvedValue({
+      id: 'claim-1',
+      bookingId: 'booking-1',
+      status: PaymentClaimStatus.PENDING_REVIEW,
+    });
+    txMock.booking.findUnique.mockResolvedValue(bookingRecord);
+    txMock.mpesaLedgerTransaction.update.mockResolvedValue({});
+    txMock.paymentClaim.update.mockResolvedValue({});
+    txMock.payment.upsert.mockResolvedValue({});
+    txMock.booking.update.mockResolvedValue({});
+    bookingsServiceMock.confirmBookingPayment.mockResolvedValue({});
+    notificationsMock.create.mockResolvedValue({});
 
-    const res = await service.handleC2bConfirmation({
+    const res = await service.handleConfirmation({
       TransID: 'QA12BC34DE',
-      TransAmount: '1000',
-      BillRefNumber: '',
-      BusinessShortCode: '400200',
-      MSISDN: '254712345678',
+      TransTime: '20261227172400',
+      TransAmount: '1000.00',
+      BusinessShortCode: '174379',
+      BillRefNumber: 'SHC-1001',
+      MSISDN: '254700000000',
     });
 
-    expect(res).toEqual({ ResultCode: 0, ResultDesc: 'Success' });
-    expect(prismaMock.paymentClaim.updateMany).toHaveBeenCalledWith(
+    expect(res.status).toBe('ALLOCATED');
+    expect(txMock.paymentClaim.update).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({
-          receiptCode: 'QA12BC34DE',
-          bookingId: 'b-1',
-          status: PaymentClaimStatus.PENDING_REVIEW,
-        }),
-        data: expect.objectContaining({
-          ledgerTxId: 'l-1',
-          status: PaymentClaimStatus.VERIFIED,
-        }),
+        where: { id: 'claim-1' },
+        data: expect.objectContaining({ status: PaymentClaimStatus.VERIFIED }),
       }),
     );
     expect(bookingsServiceMock.confirmBookingPayment).toHaveBeenCalledWith(
-      'b-1',
-      prismaMock,
+      'booking-1',
+      txMock,
     );
-  });
-
-  it('records unknown reference into MpesaLedgerTransaction as RECEIVED', async () => {
-    prismaMock.booking.findUnique.mockResolvedValueOnce(null);
-    prismaMock.booking.findFirst.mockResolvedValueOnce(null);
-    prismaMock.mpesaLedgerTransaction.findUnique.mockResolvedValueOnce(null);
-    prismaMock.mpesaLedgerTransaction.upsert.mockResolvedValueOnce({
-      id: 'l-2',
-      receiptCode: 'QB99ZZ11AA',
-      status: MpesaLedgerStatus.RECEIVED,
-    });
-
-    const res = await service.handleC2bConfirmation({
-      TransID: 'QB99ZZ11AA',
-      TransAmount: 1500,
-      BillRefNumber: 'UNKNOWN-REF',
-      BusinessShortCode: '400200',
-    });
-
-    expect(res).toEqual({
-      ResultCode: 0,
-      ResultDesc: 'Ledger recorded (unknown booking)',
-    });
-    expect(bookingsServiceMock.confirmBookingPayment).not.toHaveBeenCalled();
   });
 });
