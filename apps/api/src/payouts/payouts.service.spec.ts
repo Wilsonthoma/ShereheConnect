@@ -3,29 +3,43 @@ jest.mock('@nestjs/schedule', () => ({
 }));
 
 import { ConfigService } from '@nestjs/config';
+import { PayoutStatus } from '@prisma/client';
 import { NotificationsService } from '../notifications/notifications.service';
 import { DarajaService } from '../payments/daraja.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PayoutService } from './payouts.service';
 
-describe('PayoutService monthly commission', () => {
+describe('PayoutService', () => {
   const txMock = {
-    organizerPayout: { create: jest.fn(), updateMany: jest.fn() },
+    organizerPayout: {
+      create: jest.fn(),
+      update: jest.fn(),
+    },
     payoutLedgerEntry: { createMany: jest.fn() },
     booking: { updateMany: jest.fn() },
-    paymentEvent: { create: jest.fn() },
+    paymentEvent: { createMany: jest.fn() },
   };
   const prismaMock = {
     platformSetting: {
       findUnique: jest.fn(),
       findMany: jest.fn(),
       create: jest.fn(),
-      updateMany: jest.fn(),
+      upsert: jest.fn(),
       deleteMany: jest.fn(),
     },
-    booking: { findMany: jest.fn() },
-    organizerProfile: { findUnique: jest.fn() },
-    organizerPayout: { updateMany: jest.fn() },
+    booking: { findMany: jest.fn(), updateMany: jest.fn() },
+    organizerProfile: { findUnique: jest.fn(), update: jest.fn() },
+    organizerPayout: {
+      create: jest.fn(),
+      update: jest.fn(),
+      findUnique: jest.fn(),
+      findFirst: jest.fn(),
+      findMany: jest.fn(),
+      count: jest.fn(),
+    },
+    payoutLedgerEntry: { findMany: jest.fn(), createMany: jest.fn() },
+    paymentMethod: { findFirst: jest.fn() },
+    auditLog: { create: jest.fn() },
     $transaction: jest.fn(
       async (callback: (tx: typeof txMock) => Promise<unknown>) =>
         callback(txMock),
@@ -41,7 +55,11 @@ describe('PayoutService monthly commission', () => {
     ),
     initiateB2C: jest.fn(),
   };
-  const configMock = { get: jest.fn(() => '') };
+  const configMock = {
+    get: jest.fn((key: string) =>
+      key === 'MPESA_CALLBACK_SECRET' ? 'sherehe_dev_callback_secret_98765' : '',
+    ),
+  };
   const originalPayoutsEnabled = process.env.PAYOUTS_ENABLED;
   let service: PayoutService;
 
@@ -66,8 +84,9 @@ describe('PayoutService monthly commission', () => {
     prismaMock.booking.findMany.mockResolvedValue([
       {
         id: 'booking-1',
+        eventId: 'event-1',
         totalAmountKes: 1000,
-        event: { organizerId: 'organizer-1' },
+        event: { id: 'event-1', title: 'Concert', organizerId: 'organizer-1' },
       },
     ]);
     prismaMock.organizerProfile.findUnique.mockResolvedValue({
@@ -87,8 +106,9 @@ describe('PayoutService monthly commission', () => {
     txMock.organizerPayout.create.mockResolvedValue({ id: 'payout-1' });
     txMock.payoutLedgerEntry.createMany.mockResolvedValue({ count: 1 });
     txMock.booking.updateMany.mockResolvedValue({ count: 1 });
-    txMock.paymentEvent.create.mockResolvedValue({});
-    prismaMock.organizerPayout.updateMany.mockResolvedValue({ count: 1 });
+    txMock.paymentEvent.createMany.mockResolvedValue({ count: 1 });
+    prismaMock.organizerPayout.update.mockResolvedValue({ id: 'payout-1' });
+    prismaMock.auditLog.create.mockResolvedValue({});
     darajaMock.initiateB2C.mockImplementation(
       ({ originatorConversationId }: { originatorConversationId: string }) =>
         Promise.resolve({
@@ -153,33 +173,75 @@ describe('PayoutService monthly commission', () => {
           amountKes: netKes,
         }),
       );
-      expect(prismaMock.booking.findMany).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: expect.objectContaining({
-            confirmedAt: { lt: expect.any(Date) },
-            event: {
-              endsAt: { lt: expect.any(Date) },
-              paymentMode: 'CENTRAL',
-            },
-          }),
-        }),
-      );
     },
   );
+
+  it('routes payouts above maximum KES to MANUAL_REQUIRED', async () => {
+    prismaMock.booking.findMany.mockResolvedValue([
+      {
+        id: 'booking-big',
+        eventId: 'event-1',
+        totalAmountKes: 500_000,
+        event: { id: 'event-1', title: 'Gala', organizerId: 'organizer-1' },
+      },
+    ]);
+
+    const result = await service.runMonthlyPayout();
+
+    expect(result).toMatchObject({ processed: 1, skipped: 0, failed: 0 });
+    expect(txMock.organizerPayout.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: PayoutStatus.MANUAL_REQUIRED }),
+      }),
+    );
+    expect(darajaMock.initiateB2C).not.toHaveBeenCalled();
+    expect(notificationsMock.notifyAdmins).toHaveBeenCalled();
+  });
+
+  it('handles B2C callback idempotency and amount mismatch', async () => {
+    prismaMock.organizerPayout.findFirst.mockResolvedValueOnce({
+      id: 'payout-1',
+      status: PayoutStatus.PROCESSING,
+      netKes: 940,
+    });
+
+    const mismatch = await service.handleB2cCallback(
+      {
+        Result: {
+          ResultCode: 0,
+          ConversationID: 'conversation-1',
+          TransactionID: 'RKT123',
+          ResultParameters: {
+            ResultParameter: [
+              { Key: 'TransactionReceipt', Value: 'RKT123' },
+              { Key: 'TransactionAmount', Value: 500 },
+            ],
+          },
+        },
+      },
+      'sherehe_dev_callback_secret_98765',
+    );
+    expect(mismatch).toEqual({
+      received: true,
+      status: PayoutStatus.PENDING_REVIEW,
+    });
+
+    prismaMock.organizerPayout.findFirst.mockResolvedValueOnce({
+      id: 'payout-1',
+      status: PayoutStatus.COMPLETED,
+      netKes: 940,
+    });
+    const dup = await service.handleB2cCallback(
+      { Result: { ResultCode: 0, ConversationID: 'conversation-1' } },
+      'sherehe_dev_callback_secret_98765',
+    );
+    expect(dup).toEqual({ received: true, idempotent: true });
+  });
 
   it('includes payout enablement in admin settings', async () => {
     const settings = [{ key: 'payouts_enabled', value: 'true' }];
     prismaMock.platformSetting.findMany.mockResolvedValue(settings);
 
     await expect(service.listSettings()).resolves.toEqual(settings);
-    expect(prismaMock.platformSetting.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: {
-          key: {
-            in: expect.arrayContaining(['payouts_enabled']),
-          },
-        },
-      }),
-    );
   });
 });

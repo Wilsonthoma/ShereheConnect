@@ -2,48 +2,94 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { AlertCircle, Loader2, Smartphone } from 'lucide-react';
 import { Button } from '@/components/ui';
 import { organizerApi, type OrganizerPaymentMethod } from '@/lib/organizerApi';
-import { payoutsApi, type OrganizerPayout, type PendingSettlementSummary } from '@/lib/payoutsApi';
-import { toast } from '@/lib/toast';
+import {
+  payoutsApi,
+  type OrganizerPayout,
+  type PendingSettlementSummary,
+} from '@/lib/payoutsApi';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Something went wrong.';
 }
 
+function formatCommissionPercent(feeRateBps?: number | null): string {
+  const pct = (feeRateBps ?? 0) / 100;
+  return `${pct.toFixed(2).replace(/\.?0+$/, '')}%`;
+}
+
+function formatDateTime(value?: string | Date | null): string {
+  if (!value) return '—';
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
+}
+
+function formatDate(value?: string | Date | null): string {
+  if (!value) return '—';
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleDateString();
+}
+
+function statusBadgeClass(status: string): string {
+  switch (status) {
+    case 'COMPLETED':
+      return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300';
+    case 'PENDING':
+    case 'PROCESSING':
+      return 'bg-sky-100 text-sky-800 dark:bg-sky-950/50 dark:text-sky-300';
+    case 'PENDING_REVIEW':
+    case 'MANUAL_REQUIRED':
+      return 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300';
+    case 'FAILED':
+    case 'REVERSED':
+      return 'bg-red-100 text-red-800 dark:bg-red-950/50 dark:text-red-300';
+    default:
+      return 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300';
+  }
+}
+
 export default function OrganizerPayoutsPage() {
   const [payouts, setPayouts] = useState<OrganizerPayout[]>([]);
   const [summary, setSummary] = useState<PendingSettlementSummary | null>(null);
-  const [paymentMethods, setPaymentMethods] = useState<OrganizerPaymentMethod[]>([]);
-  const [paymentMethodId, setPaymentMethodId] = useState('');
+  const [defaultMethod, setDefaultMethod] =
+    useState<OrganizerPaymentMethod | null>(null);
+  const [fallbackPhone, setFallbackPhone] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [savingMethod, setSavingMethod] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
-    setError(null);
     try {
       const [items, pending, profile] = await Promise.all([
         payoutsApi.listMyPayouts(),
         payoutsApi.getMyPayoutSummary(),
         organizerApi.getProfile(),
       ]);
+      setError(null);
       setPayouts(items);
       setSummary(pending);
+
       const eligibleMethods = (profile?.paymentMethods ?? []).filter(
         (method) =>
           method.isActive &&
           Boolean(method.phoneNumber) &&
           ['POCHI', 'SEND_MONEY'].includes(method.methodType),
       );
-      setPaymentMethods(eligibleMethods);
-      setPaymentMethodId(
-        profile?.payoutMethodId ??
-          eligibleMethods.find((method) => method.isDefault)?.id ??
-          eligibleMethods[0]?.id ??
-          '',
+
+      const resolvedDefault =
+        (profile?.payoutMethodId
+          ? eligibleMethods.find(
+              (method) => method.id === profile.payoutMethodId,
+            )
+          : undefined) ??
+        eligibleMethods.find((method) => method.isDefault) ??
+        eligibleMethods[0] ??
+        null;
+
+      setDefaultMethod(resolvedDefault);
+      setFallbackPhone(
+        resolvedDefault?.phoneNumber ?? profile?.payoutPhone ?? null,
       );
     } catch (loadError: unknown) {
       setError(errorMessage(loadError));
@@ -56,69 +102,102 @@ export default function OrganizerPayoutsPage() {
     void load();
   }, [load]);
 
-  const savePaymentMethod = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!paymentMethodId) {
-      setError('Choose an active M-Pesa phone method before saving.');
-      return;
-    }
-
-    setSavingMethod(true);
-    setError(null);
-    try {
-      await payoutsApi.updatePayoutMethod(paymentMethodId);
-      toast.success('Payout method saved');
-    } catch (saveError: unknown) {
-      const message = errorMessage(saveError);
-      setError(message);
-      toast.error('Could not save payout method', message);
-    } finally {
-      setSavingMethod(false);
-    }
-  };
-
-  const latestCompleted = payouts.find((payout) => payout.status === 'COMPLETED');
+  const latestCompleted = payouts.find(
+    (payout) => payout.status === 'COMPLETED',
+  );
+  const attentionCount = payouts.filter((payout) =>
+    ['PENDING_REVIEW', 'MANUAL_REQUIRED', 'FAILED'].includes(payout.status),
+  ).length;
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="heading-display text-2xl text-slate-900 dark:text-white">Payouts</h1>
-        <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-          Track monthly ticket settlements and choose an M-Pesa payout method.
-        </p>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="heading-display text-2xl text-slate-900 dark:text-white">
+            Payouts
+          </h1>
+          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+            Track monthly ticket settlements and view your default onboarding
+            payout number.
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="secondary"
+          disabled={loading}
+          onClick={() => void load()}
+        >
+          {loading ? 'Refreshing...' : 'Refresh'}
+        </Button>
       </div>
 
       {error && (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-xl border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300"
+          className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/30 dark:text-red-200"
         >
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+          <span className="font-semibold">Error: </span>
           {error}
+        </div>
+      )}
+
+      {attentionCount > 0 && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200"
+        >
+          {attentionCount}{' '}
+          {attentionCount === 1 ? 'payout has' : 'payouts have'} status notes or
+          review requirements in your payout history below.
         </div>
       )}
 
       <div className="grid gap-4 md:grid-cols-2">
         <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-          <p className="text-sm text-slate-500">Estimated next payout</p>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-medium text-slate-500 dark:text-slate-400">
+              Estimated next payout
+            </h2>
+            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+              {formatCommissionPercent(summary?.feeRateBps)} commission
+            </span>
+          </div>
+
           {loading ? (
-            <Loader2 className="mt-3 h-5 w-5 animate-spin text-[#29ABE2]" />
+            <div className="mt-4 space-y-2">
+              <div className="h-8 w-40 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+              <div className="h-4 w-56 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+            </div>
           ) : (
             <>
-              <p className="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                KES {(summary?.unsettledGrossKes ?? 0).toLocaleString()}
+              <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">
+                KES {(summary?.estimatedNetKes ?? 0).toLocaleString()}
               </p>
-              <p className="text-sm text-slate-500">
-                {summary?.unsettledCount ?? 0} confirmed bookings ·{' '}
-                {((summary?.feeRateBps ?? 0) / 100).toFixed(0)}% commission
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Estimated net after KES{' '}
+                {(summary?.estimatedFeeKes ?? 0).toLocaleString()} fee
               </p>
-              <p className="mt-1 text-xs text-slate-500">
-                Estimated net: KES {(summary?.estimatedNetKes ?? 0).toLocaleString()}
-                {' · '}Fee: KES {(summary?.estimatedFeeKes ?? 0).toLocaleString()}
-              </p>
+              <dl className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-100 pt-3 text-xs dark:border-slate-800">
+                <div>
+                  <dt className="text-slate-500 dark:text-slate-400">
+                    Unsettled gross
+                  </dt>
+                  <dd className="mt-0.5 font-semibold text-slate-800 dark:text-slate-200">
+                    KES {(summary?.grossKes ?? 0).toLocaleString()}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500 dark:text-slate-400">
+                    Confirmed bookings
+                  </dt>
+                  <dd className="mt-0.5 font-semibold text-slate-800 dark:text-slate-200">
+                    {summary?.bookingsCount ?? 0}
+                  </dd>
+                </div>
+              </dl>
               {summary?.nextPayoutAt && (
-                <p className="mt-3 text-xs text-slate-500">
-                  Monthly payout: {new Date(summary.nextPayoutAt).toLocaleString()}
+                <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                  Monthly payout: {formatDateTime(summary.nextPayoutAt)}
                 </p>
               )}
             </>
@@ -126,113 +205,156 @@ export default function OrganizerPayoutsPage() {
         </section>
 
         <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center gap-2">
-            <Smartphone className="h-5 w-5 text-[#1A8CC4]" />
-            <h2 className="font-semibold text-slate-900 dark:text-white">Payout destination</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-semibold text-slate-900 dark:text-white">
+              Payout destination
+            </h2>
+            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+              Default
+            </span>
           </div>
-          {paymentMethods.length > 0 ? (
-            <form onSubmit={savePaymentMethod} className="mt-3 space-y-3">
-              <select
-                aria-label="M-Pesa payout method"
-                value={paymentMethodId}
-                onChange={(event) => setPaymentMethodId(event.target.value)}
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
-              >
-                {paymentMethods.map((method) => (
-                  <option key={method.id} value={method.id}>
-                    {method.displayLabel || method.methodType} · {method.phoneNumber}
-                    {method.isDefault ? ' · Default' : ''}
-                  </option>
-                ))}
-              </select>
-              <Button type="submit" variant="primary" isLoading={savingMethod}>
-                Save payout method
-              </Button>
-            </form>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Locked to the number configured during onboarding.
+          </p>
+
+          {loading ? (
+            <div className="mt-4 h-16 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+          ) : defaultMethod || fallbackPhone ? (
+            <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-800/50">
+              <p className="font-mono text-base font-semibold text-slate-900 dark:text-white">
+                {defaultMethod?.phoneNumber || fallbackPhone}
+              </p>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                {defaultMethod
+                  ? `${defaultMethod.displayLabel || defaultMethod.methodType} · Default onboarding method`
+                  : 'Default onboarding payout number'}
+              </p>
+            </div>
           ) : (
-            <p className="mt-3 text-sm text-slate-500">
-              Add an active M-Pesa Pochi or Send Money method with a phone number to enable
-              automated payouts.
-            </p>
+            <div className="mt-4 rounded-xl border border-dashed border-slate-300 p-4 text-sm text-slate-600 dark:border-slate-700 dark:text-slate-300">
+              No default payout number is on file yet. Contact an administrator
+              to assign your onboarding payout number.
+            </div>
           )}
-          <p className="mt-2 text-xs text-slate-500">
-            Payouts run monthly. Active subscribers pay 3% commission; standard accounts pay 6%.
+
+          <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+            Changes to your payout number are handled by an administrator upon
+            request. Payouts run monthly: 3% commission for active subscribers,
+            6% for standard accounts.
           </p>
         </section>
       </div>
 
       {latestCompleted && (
         <section className="rounded-2xl border border-emerald-200 bg-emerald-50 p-5 dark:border-emerald-900 dark:bg-emerald-950/20">
-          <p className="text-sm font-semibold text-emerald-900 dark:text-emerald-200">
-            Last completed payout
-          </p>
-          <p className="mt-1 text-lg font-bold text-emerald-900 dark:text-emerald-100">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-sm font-semibold text-emerald-900 dark:text-emerald-200">
+              Last completed payout
+            </h2>
+            <span className="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+              {latestCompleted.b2cReceipt
+                ? `Receipt: ${latestCompleted.b2cReceipt}`
+                : 'Completed'}
+            </span>
+          </div>
+          <p className="mt-1 text-xl font-bold text-emerald-950 dark:text-emerald-100">
             KES {latestCompleted.netKes.toLocaleString()}
           </p>
-          <p className="text-sm text-emerald-800 dark:text-emerald-300">
-            {latestCompleted.processedAt
-              ? new Date(latestCompleted.processedAt).toLocaleString()
-              : new Date(latestCompleted.createdAt).toLocaleString()}
-            {latestCompleted.b2cReceipt ? ` · Receipt ${latestCompleted.b2cReceipt}` : ''}
+          <p className="mt-1 text-xs text-emerald-800 dark:text-emerald-300">
+            Processed on{' '}
+            {formatDateTime(
+              latestCompleted.processedAt ?? latestCompleted.createdAt,
+            )}
           </p>
         </section>
       )}
 
       <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="border-b border-slate-200 p-5 dark:border-slate-800">
-          <h2 className="font-bold text-slate-900 dark:text-white">Payout history</h2>
+        <div className="flex items-center justify-between border-b border-slate-200 p-5 dark:border-slate-800">
+          <h2 className="font-bold text-slate-900 dark:text-white">
+            Payout history
+          </h2>
+          {!loading && (
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              {payouts.length} {payouts.length === 1 ? 'record' : 'records'}
+            </span>
+          )}
         </div>
+
         {loading ? (
-          <div className="p-8 text-center text-sm text-slate-500">Loading payouts…</div>
+          <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+            Loading payouts...
+          </div>
         ) : payouts.length === 0 ? (
-          <div className="p-8 text-center text-sm text-slate-500">
-            No payouts yet. Eligible confirmed bookings will appear here after the event and
-            settlement period.
+          <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+            No payouts yet. Eligible confirmed bookings will appear here after
+            the event and settlement period.
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[700px] text-left text-sm">
-              <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800">
+            <table className="w-full min-w-[720px] text-left text-sm">
+              <thead className="bg-slate-50 text-xs uppercase tracking-wider text-slate-500 dark:bg-slate-800 dark:text-slate-400">
                 <tr>
-                  <th className="p-3">Date</th>
-                  <th className="p-3">Bookings</th>
-                  <th className="p-3">Gross</th>
-                  <th className="p-3">Fee</th>
-                  <th className="p-3">Net</th>
-                  <th className="p-3">Status</th>
-                  <th className="p-3">Receipt</th>
+                  <th className="px-4 py-3">Date</th>
+                  <th className="px-4 py-3">Bookings</th>
+                  <th className="px-4 py-3">Gross</th>
+                  <th className="px-4 py-3">Fee</th>
+                  <th className="px-4 py-3">Net</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Receipt</th>
                 </tr>
               </thead>
-              <tbody>
-                {payouts.map((payout) => (
-                  <tr key={payout.id} className="border-t border-slate-100 dark:border-slate-800">
-                    <td className="p-3">{new Date(payout.createdAt).toLocaleDateString()}</td>
-                    <td className="p-3">{payout._count?.ledger ?? payout._count?.bookings ?? '—'}</td>
-                    <td className="p-3">KES {payout.grossKes.toLocaleString()}</td>
-                    <td className="p-3">KES {payout.feeKes.toLocaleString()}</td>
-                    <td className="p-3 font-semibold">KES {payout.netKes.toLocaleString()}</td>
-                    <td className="p-3">
-                      <span className="inline-flex items-center gap-1">
-                        {['PENDING', 'PROCESSING'].includes(payout.status) && (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {payouts.map((payout) => {
+                  const bookingCount =
+                    payout._count?.ledger ?? payout._count?.bookings ?? '—';
+                  return (
+                    <tr
+                      key={payout.id}
+                      className="transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                    >
+                      <td className="px-4 py-3 whitespace-nowrap text-slate-700 dark:text-slate-300">
+                        {formatDate(payout.createdAt)}
+                      </td>
+                      <td className="px-4 py-3 text-slate-700 dark:text-slate-300">
+                        {bookingCount}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap text-slate-700 dark:text-slate-300">
+                        KES {payout.grossKes.toLocaleString()}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap text-slate-500 dark:text-slate-400">
+                        KES {payout.feeKes.toLocaleString()}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap font-semibold text-slate-900 dark:text-white">
+                        KES {payout.netKes.toLocaleString()}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-medium ${statusBadgeClass(
+                            payout.status,
+                          )}`}
+                        >
+                          {payout.status}
+                        </span>
+                        {payout.failureReason && (
+                          <p className="mt-1 max-w-56 text-xs text-amber-800 dark:text-amber-300">
+                            {payout.failureReason}
+                          </p>
                         )}
-                        {payout.status}
-                      </span>
-                      {payout.status === 'PENDING_REVIEW' && payout.failureReason && (
-                        <p className="mt-1 max-w-48 text-xs text-amber-700 dark:text-amber-300">
-                          {payout.failureReason}
-                        </p>
-                      )}
-                    </td>
-                    <td className="p-3">{payout.b2cReceipt || '—'}</td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap font-mono text-xs text-slate-600 dark:text-slate-300">
+                        {payout.b2cReceipt || '—'}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
+
         {!loading && (
-          <div className="border-t border-slate-100 p-4 text-right dark:border-slate-800">
+          <div className="border-t border-slate-100 px-5 py-3.5 text-right dark:border-slate-800">
             <Link
               href="/organizer/payments"
               className="text-sm font-medium text-[#1A8CC4] hover:underline"

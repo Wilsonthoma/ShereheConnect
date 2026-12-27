@@ -1,6 +1,7 @@
+// src/payouts/dto/payout-filter.dto.ts
 import { PayoutStatus } from '@prisma/client';
-import { IsEnum, IsInt, IsOptional, IsUUID, Max, Min } from 'class-validator';
 import { Transform } from 'class-transformer';
+import { IsEnum, IsInt, IsOptional, IsUUID, Max, Min } from 'class-validator';
 
 export class PayoutFilterDto {
   @IsOptional()

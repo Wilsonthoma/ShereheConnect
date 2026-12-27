@@ -12,16 +12,16 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
-import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';   // ← fixed path
+import { RolesGuard } from '../auth/guards/roles.guard';
 import { PrismaService } from '../prisma/prisma.service';
-import { PayoutService } from './payouts.service';
-import { PayoutFilterDto } from './dto/payout-filter.dto';
-import { UpdatePayoutMethodDto } from './dto/update-payout-method.dto';
-import { SetPayoutSettingDto } from './dto/set-payout-setting.dto';
 import { MarkManualPayoutDto } from './dto/mark-manual-payout.dto';
+import { PayoutFilterDto } from './dto/payout-filter.dto';
 import { ReconcilePayoutDto } from './dto/reconcile-payout.dto';
+import { SetPayoutSettingDto } from './dto/set-payout-setting.dto';
+import { UpdatePayoutMethodDto } from './dto/update-payout-method.dto';
+import { PayoutService } from './payouts.service';           // ← fixed: PayoutService (singular)
 
 interface AuthenticatedRequest {
   user: { id: string };
@@ -30,7 +30,7 @@ interface AuthenticatedRequest {
 @Controller()
 export class PayoutsController {
   constructor(
-    private readonly payouts: PayoutService,
+    private readonly payouts: PayoutService,      // ← fixed name
     private readonly prisma: PrismaService,
   ) {}
 
