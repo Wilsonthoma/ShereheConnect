@@ -103,12 +103,14 @@ function statusTone(status: BookingStatus): string {
 
 function BookingCard({
   booking,
+  now,
   onCancel,
   onReleaseAndRestart,
   cancellingId,
   releasingId,
 }: {
   booking: BookingRecord;
+  now: number;
   onCancel: (id: string) => void;
   onReleaseAndRestart: (booking: BookingRecord) => void;
   cancellingId: string | null;
@@ -151,12 +153,11 @@ function BookingCard({
   const isVerifying = booking.status === 'PENDING_VERIFICATION';
   const isExpired = booking.status === 'EXPIRED';
 
+  const anchorMs = new Date(booking.updatedAt || booking.createdAt).getTime();
   const verificationTimedOut =
     isVerifying &&
-    (() => {
-      const anchor = new Date(booking.updatedAt || booking.createdAt).getTime();
-      return Date.now() - anchor > VERIFICATION_TIMEOUT_MS;
-    })();
+    Number.isFinite(anchorMs) &&
+    now - anchorMs > VERIFICATION_TIMEOUT_MS;
 
   const countdown = useCountdown(
     booking.expiresAt,
@@ -455,6 +456,7 @@ function BookingsContent() {
   const [error, setError] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [releasingId, setReleasingId] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
 
   const loadBookings = useCallback(async () => {
     setLoading(true);
@@ -464,6 +466,7 @@ function BookingsContent() {
         statusFilter ? { status: statusFilter as BookingStatus } : undefined,
       );
       setBookings(items);
+      setNow(Date.now());
     } catch (err) {
       setError(err instanceof Error ? err.message : t('bookings.error.load'));
     } finally {
@@ -480,10 +483,16 @@ function BookingsContent() {
       (b) => b.status === 'PENDING_VERIFICATION',
     );
     if (!hasVerifying) return;
-    const timer = window.setInterval(() => {
+    const pollTimer = window.setInterval(() => {
       void loadBookings();
     }, 5000);
-    return () => window.clearInterval(timer);
+    const clockTimer = window.setInterval(() => {
+      setNow(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(pollTimer);
+      window.clearInterval(clockTimer);
+    };
   }, [bookings, loadBookings]);
 
   async function handleCancel(id: string) {
@@ -605,6 +614,7 @@ function BookingsContent() {
               <BookingCard
                 key={booking.id}
                 booking={booking}
+                now={now}
                 onCancel={handleCancel}
                 onReleaseAndRestart={handleReleaseAndRestart}
                 cancellingId={cancellingId}

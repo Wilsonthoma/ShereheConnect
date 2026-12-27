@@ -29,6 +29,7 @@ import { toast } from '@/lib/toast';
 
 const POLL_INTERVAL_MS = 3000;
 const SUCCESS_REDIRECT_DELAY_MS = 1500;
+const STK_PROMPT_WINDOW_SECONDS = 60;
 
 function messageFromError(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
@@ -40,6 +41,12 @@ function remainingHold(expiresAt: string, now: number): string {
     2,
     '0',
   )}`;
+}
+
+function remainingPromptSeconds(startedAtMs: number | null, nowMs: number): number {
+  if (!startedAtMs) return STK_PROMPT_WINDOW_SECONDS;
+  const elapsed = Math.floor((nowMs - startedAtMs) / 1000);
+  return Math.max(0, STK_PROMPT_WINDOW_SECONDS - elapsed);
 }
 
 export default function BookingPaymentPage() {
@@ -58,6 +65,7 @@ export default function BookingPaymentPage() {
   const [initiatingStk, setInitiatingStk] = useState(false);
   const [checkoutRequestId, setCheckoutRequestId] = useState<string | null>(null);
   const [stkStatus, setStkStatus] = useState<TicketStkStatus | null>(null);
+  const [promptStartedAt, setPromptStartedAt] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(0);
   const [success, setSuccess] = useState(false);
@@ -110,6 +118,11 @@ export default function BookingPaymentPage() {
         setStkStatus(
           (pendingStkPayment?.status as TicketStkStatus | undefined) ?? null,
         );
+        if (pendingStkPayment?.status === 'PENDING' && pendingStkPayment.createdAt) {
+          setPromptStartedAt(new Date(pendingStkPayment.createdAt).getTime());
+        } else {
+          setPromptStartedAt(null);
+        }
         if (
           latest.status === 'CONFIRMED' ||
           latest.status === 'CHECKED_IN' ||
@@ -262,11 +275,13 @@ export default function BookingPaymentPage() {
         setStkStatus(status.status);
         if (status.status === 'SUCCESS') {
           setCheckoutRequestId(null);
+          setPromptStartedAt(null);
           toast.success('Payment confirmed', 'Your tickets are ready.');
           void refreshPaymentEvents();
           setSuccess(true);
         } else if (status.status === 'FAILED' || status.status === 'MISMATCHED') {
           setCheckoutRequestId(null);
+          setPromptStartedAt(null);
           void refreshPaymentEvents();
           if (status.status === 'FAILED') {
             setError(
@@ -274,6 +289,8 @@ export default function BookingPaymentPage() {
                 'M-Pesa confirmed that the payment did not complete. You can send a new prompt while your 5-minute hold is active.',
             );
           }
+        } else if (status.status === 'PENDING_REVIEW') {
+          setPromptStartedAt(null);
         }
       } catch (pollError: unknown) {
         if (!active) return;
@@ -321,6 +338,7 @@ export default function BookingPaymentPage() {
       setStkPhone(normalized);
       setCheckoutRequestId(result.checkoutRequestId);
       setStkStatus(result.status);
+      setPromptStartedAt(result.status === 'PENDING' ? Date.now() : null);
       if (result.status === 'PENDING_REVIEW') {
         toast.warning('Payment needs verification', result.customerMessage);
       } else {
@@ -454,6 +472,8 @@ export default function BookingPaymentPage() {
     stkStatus === 'PENDING' ||
     stkStatus === 'PENDING_REVIEW' ||
     stkStatus === 'MISMATCHED';
+  const promptSecondsLeft =
+    stkStatus === 'PENDING' ? remainingPromptSeconds(promptStartedAt, now) : 0;
   const stkError =
     stkStatus === 'MISMATCHED'
       ? t('bookingPay.status.mismatched')
@@ -577,11 +597,18 @@ export default function BookingPaymentPage() {
                           : t('bookingPay.status.waitingBody')}
                     </p>
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-                      <span className="font-mono text-sm text-amber-700 dark:text-amber-400">
-                        {t('bookingPay.status.holdExpiresIn', {
-                          time: remainingHold(booking.expiresAt, now),
-                        })}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-sm">
+                        {stkStatus === 'PENDING' && (
+                          <span className="font-semibold text-[#1A8CC4] dark:text-[#29ABE2]">
+                            M-Pesa prompt: 00:{String(promptSecondsLeft).padStart(2, '0')}
+                          </span>
+                        )}
+                        <span className="text-amber-700 dark:text-amber-400">
+                          {t('bookingPay.status.holdExpiresIn', {
+                            time: remainingHold(booking.expiresAt, now),
+                          })}
+                        </span>
+                      </div>
                       <Button
                         type="button"
                         variant="outline"

@@ -288,6 +288,7 @@ function ChangeBookingContent() {
                 setDestination(null);
                 setTicketTierId('');
                 setQuote(null);
+                setError(null);
                 setLoadingDestination(false);
               }}
               placeholder={t('bookings.change.searchPlaceholder')}
@@ -303,7 +304,7 @@ function ChangeBookingContent() {
             <select
               id="destination-event"
               value={eventId}
-              onChange={(event) => void selectEvent(event.target.value)}
+              onChange={(event) => selectEvent(event.target.value)}
               disabled={loadingEvents || previewing || submitting}
               className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none focus:border-[#29ABE2] disabled:opacity-60 dark:border-slate-600 dark:bg-[#2B2B2B] dark:text-white"
             >
@@ -341,6 +342,7 @@ function ChangeBookingContent() {
                 onChange={(event) => {
                   setTicketTierId(event.target.value);
                   setQuote(null);
+                  setError(null);
                 }}
                 disabled={
                   loadingDestination || availableTiers.length === 0 || previewing || submitting
@@ -415,6 +417,11 @@ function ChangeBookingContent() {
               <p className="text-xs text-slate-600 dark:text-slate-300">
                 {t('bookings.change.revalidate')}
               </p>
+              {quote.amountDueKes > 0 && (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  Confirming starts a 5-minute reservation hold while you complete the M-Pesa STK payment.
+                </p>
+              )}
               <button
                 type="button"
                 disabled={submitting}

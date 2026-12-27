@@ -75,8 +75,6 @@ const RESUME_PAYMENT_STATUSES = new Set<string>([
   'FAILED',
 ]);
 
-const VERIFICATION_WINDOW_MS = 60_000;
-
 export default function EventDetailPage() {
   const params = useParams<{ slug: string }>();
   const router = useRouter();
@@ -401,43 +399,30 @@ export default function EventDetailPage() {
     const status = String(existingBooking.status).toUpperCase();
     const href = `/bookings/${encodeURIComponent(existingBooking.id)}/pay`;
 
-    const isTimedOutVerification =
-      status === 'PENDING_VERIFICATION' &&
-      (() => {
-        const anchor = new Date(
-          existingBooking.updatedAt || existingBooking.createdAt,
-        ).getTime();
-        return (
-          Number.isFinite(anchor) && Date.now() - anchor > VERIFICATION_WINDOW_MS
-        );
-      })();
-
     if (status === 'PENDING_VERIFICATION') {
       return {
         href,
-        label: isTimedOutVerification ? 'Re-Paste M-Pesa SMS' : 'View Verification',
-        tone: isTimedOutVerification ? ('red' as const) : ('amber' as const),
-        hint: isTimedOutVerification
-          ? 'Verification timed out after 60s. Release this hold to start afresh, or open payment to re-paste.'
-          : 'We are checking your M-Pesa message. Open to see live status.',
-        canRelease: isTimedOutVerification,
+        label: 'View Payment Status',
+        tone: 'amber' as const,
+        hint: 'Payment is awaiting confirmation. Open to check live status.',
+        canRelease: false,
       };
     }
     if (status === 'EXPIRED') {
       return {
         href,
-        label: 'Verify Payment (Hold Expired)',
+        label: 'Open Payment Page',
         tone: 'red' as const,
-        hint: 'Your hold expired. Release to start afresh, or verify your M-Pesa SMS if you already paid.',
+        hint: 'Your reservation hold expired. Release it to start a new booking.',
         canRelease: true,
       };
     }
     if (status === 'FAILED') {
       return {
         href,
-        label: 'Retry Payment Verification',
+        label: 'Retry Payment',
         tone: 'red' as const,
-        hint: 'The M-Pesa message could not be verified. Release to start afresh or try again.',
+        hint: 'Previous payment did not complete. Open to send a new M-Pesa prompt or release.',
         canRelease: true,
       };
     }
@@ -446,7 +431,7 @@ export default function EventDetailPage() {
         href,
         label: 'Complete Payment',
         tone: 'blue' as const,
-        hint: 'Your booking is awaiting payment. Complete it to get your tickets.',
+        hint: 'Your 5-minute reservation hold is active. Complete M-Pesa payment to issue tickets.',
         canRelease: false,
       };
     }
@@ -459,7 +444,7 @@ export default function EventDetailPage() {
     setBookingError(null);
     try {
       await bookingsApi.cancelBooking(existingBooking.id, {
-        reason: 'Released expired or timed-out hold to start afresh',
+        reason: 'Released expired hold to start a fresh reservation',
       });
       setExistingBooking(null);
     } catch (err) {
