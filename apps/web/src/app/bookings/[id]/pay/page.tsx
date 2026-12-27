@@ -6,9 +6,13 @@ import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { Button } from '@/components/ui';
 import { AttendeePageShell } from '@/components/layout/AttendeePageShell';
-import { bookingsApi, type BookingRecord } from '@/lib/bookingsApi';
+import {
+  bookingsApi,
+  BookingsApiError,
+  type BookingRecord,
+} from '@/lib/bookingsApi';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
-import { CheckCircle2, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Clock, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
 import { toast } from '@/lib/toast';
 
 type NormalizedPaymentMethodType = 'PAYBILL' | 'TILL' | 'PHONE';
@@ -145,6 +149,7 @@ function formatCountdown(remainingMs: number): string {
 }
 
 function isUnauthorizedError(err: unknown): boolean {
+  if (err instanceof BookingsApiError) return err.status === 401;
   if (!err || typeof err !== 'object') return false;
   const record = err as { status?: number; message?: string };
   if (record.status === 401) return true;
@@ -156,6 +161,8 @@ interface SmsVerificationCardProps {
   smsText: string;
   verifying: boolean;
   refreshing: boolean;
+  isPendingVerification: boolean;
+  claimedReceiptCode: string | null;
   syncError: string | null;
   errorMsg: string | null;
   onRefreshStatus: () => void;
@@ -167,6 +174,8 @@ function MpesaSmsVerificationCardImpl({
   smsText,
   verifying,
   refreshing,
+  isPendingVerification,
+  claimedReceiptCode,
   syncError,
   errorMsg,
   onRefreshStatus,
@@ -199,6 +208,22 @@ function MpesaSmsVerificationCardImpl({
           {refreshing ? 'Refreshing...' : 'Refresh Status'}
         </Button>
       </div>
+
+      {isPendingVerification && (
+        <div className="rounded-xl border border-[#29ABE2]/40 bg-[#E0F2FE]/60 dark:bg-[#2B2B2B] px-3.5 py-3 text-xs text-slate-800 dark:text-slate-100 flex items-start gap-2.5">
+          <Clock className="w-4 h-4 text-[#1A8CC4] dark:text-[#29ABE2] shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="font-semibold">
+              Verification in progress — awaiting M-Pesa ledger reconciliation
+            </p>
+            <p className="text-slate-600 dark:text-slate-300">
+              {claimedReceiptCode
+                ? `Claimed code ${claimedReceiptCode} is locked to this booking. Status checks automatically until confirmed.`
+                : 'Status checks automatically until the payment matches and is confirmed.'}
+            </p>
+          </div>
+        </div>
+      )}
 
       {syncError && (
         <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
@@ -234,7 +259,9 @@ function MpesaSmsVerificationCardImpl({
           {!verifying && <ShieldCheck className="w-5 h-5" />}
           {verifying
             ? 'Verifying Message...'
-            : 'Verify Payment & Proceed to Tickets'}
+            : isPendingVerification
+              ? 'Re-check or Update M-Pesa SMS'
+              : 'Verify Payment & Proceed to Tickets'}
         </Button>
       </form>
     </div>
@@ -267,6 +294,9 @@ export default function BookingPaymentPage() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const [smsText, setSmsText] = useState('');
+  const [claimedReceiptCode, setClaimedReceiptCode] = useState<string | null>(
+    null,
+  );
   const [verifying, setVerifying] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
@@ -318,11 +348,16 @@ export default function BookingPaymentPage() {
     async (mode: 'initial' | 'poll' | 'manual') => {
       if (!bookingId) return null;
       try {
-        const latest = (await bookingsApi.getBookingById(
-          bookingId,
-        )) as BookingWithPayment;
+        const latest = (
+          mode === 'initial'
+            ? await bookingsApi.getBookingById(bookingId)
+            : await bookingsApi.refreshBookingStatus(bookingId)
+        ) as BookingWithPayment;
         if (!mountedRef.current) return null;
         setBooking(latest);
+        if (latest.claimedReceiptCode) {
+          setClaimedReceiptCode(latest.claimedReceiptCode);
+        }
         setError(null);
         setSyncError(null);
         return latest;
@@ -389,10 +424,12 @@ export default function BookingPaymentPage() {
   }, [booking?.createdAt, booking?.expiresAt]);
 
   const remainingMs = Math.max(0, holdDeadlineMs - nowMs);
+  const isPendingVerification = booking?.status === 'PENDING_VERIFICATION';
   const isHoldExpired =
-    booking?.status === 'EXPIRED' ||
-    booking?.status === 'CANCELLED' ||
-    (booking?.status === 'PENDING' && remainingMs <= 0);
+    !isPendingVerification &&
+    (booking?.status === 'EXPIRED' ||
+      booking?.status === 'CANCELLED' ||
+      (booking?.status === 'PENDING' && remainingMs <= 0));
 
   // Poll while payment is unconfirmed and tab is visible; stop once confirmed
   useEffect(() => {
@@ -454,7 +491,15 @@ export default function BookingPaymentPage() {
       stopPolling();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [booking, bookingId, isHoldExpired, verifying, fetchLatestBooking, router, success]);
+  }, [
+    booking,
+    bookingId,
+    isHoldExpired,
+    verifying,
+    fetchLatestBooking,
+    router,
+    success,
+  ]);
 
   const handleVerifySms = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -465,6 +510,29 @@ export default function BookingPaymentPage() {
     try {
       const res = await bookingsApi.verifyMpesaSms(bookingId, smsText);
       if (!mountedRef.current) return;
+
+      if (res.receiptCode) {
+        setClaimedReceiptCode(res.receiptCode);
+      }
+
+      if (res.status === 'PENDING_VERIFICATION') {
+        setBooking((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'PENDING_VERIFICATION',
+                claimedReceiptCode: res.receiptCode ?? prev.claimedReceiptCode,
+              }
+            : prev,
+        );
+        toast.info(
+          'Verification in progress',
+          res.message ||
+            'Receipt recorded. Waiting for M-Pesa ledger match before confirming tickets.',
+        );
+        return;
+      }
+
       const nextMsg =
         res.message ||
         'Transaction & booking complete — proceed to your tickets page.';
@@ -478,10 +546,18 @@ export default function BookingPaymentPage() {
       }, 1500);
     } catch (err: unknown) {
       if (!mountedRef.current) return;
+      if (isUnauthorizedError(err)) {
+        router.replace(
+          `/login?next=${encodeURIComponent(`/bookings/${bookingId}/pay`)}`,
+        );
+        return;
+      }
       const message =
-        err instanceof Error
+        err instanceof BookingsApiError
           ? err.message
-          : 'Failed to verify M-Pesa message. Please check the text and try again.';
+          : err instanceof Error
+            ? err.message
+            : 'Failed to verify M-Pesa message. Please check the text and try again.';
       setErrorMsg(message);
     } finally {
       if (mountedRef.current) setVerifying(false);
@@ -600,7 +676,11 @@ export default function BookingPaymentPage() {
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Hold Countdown (5 min limit)
               </p>
-              {isHoldExpired ? (
+              {isPendingVerification ? (
+                <span className="mt-1 inline-block rounded-full bg-[#29ABE2]/15 px-3 py-1 text-xs font-bold text-[#1A8CC4] dark:text-[#29ABE2]">
+                  Held for Verification
+                </span>
+              ) : isHoldExpired ? (
                 <span className="mt-1 inline-block rounded-full bg-red-500/15 px-3 py-1 text-xs font-bold text-red-600 dark:text-red-400">
                   Expired · Hold Released
                 </span>
@@ -687,36 +767,42 @@ export default function BookingPaymentPage() {
                       type="button"
                       variant="outline"
                       size="sm"
-                      onClick={() => copyValue('target', paymentInfo.numberOrCode)}
+                      onClick={() =>
+                        copyValue('target', paymentInfo.numberOrCode)
+                      }
                       className="rounded-md px-2.5 py-1 h-auto text-[11px] font-semibold"
                     >
                       {copiedField === 'target' ? 'Copied' : 'Copy'}
                     </Button>
                   </div>
 
-                  {paymentInfo.type === 'PAYBILL' && paymentInfo.accountNumber && (
-                    <div className="flex items-center justify-between rounded-lg bg-white dark:bg-[#3A3A3A] px-3 py-2 border border-slate-200 dark:border-slate-700">
-                      <div>
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
-                          Account Number
-                        </span>
-                        <span className="font-mono text-sm font-bold text-[#1A8CC4] dark:text-[#29ABE2]">
-                          {paymentInfo.accountNumber}
-                        </span>
+                  {paymentInfo.type === 'PAYBILL' &&
+                    paymentInfo.accountNumber && (
+                      <div className="flex items-center justify-between rounded-lg bg-white dark:bg-[#3A3A3A] px-3 py-2 border border-slate-200 dark:border-slate-700">
+                        <div>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                            Account Number
+                          </span>
+                          <span className="font-mono text-sm font-bold text-[#1A8CC4] dark:text-[#29ABE2]">
+                            {paymentInfo.accountNumber}
+                          </span>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() =>
+                            copyValue(
+                              'account',
+                              paymentInfo.accountNumber || '',
+                            )
+                          }
+                          className="rounded-md px-2.5 py-1 h-auto text-[11px] font-semibold"
+                        >
+                          {copiedField === 'account' ? 'Copied' : 'Copy'}
+                        </Button>
                       </div>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() =>
-                          copyValue('account', paymentInfo.accountNumber || '')
-                        }
-                        className="rounded-md px-2.5 py-1 h-auto text-[11px] font-semibold"
-                      >
-                        {copiedField === 'account' ? 'Copied' : 'Copy'}
-                      </Button>
-                    </div>
-                  )}
+                    )}
 
                   <div className="flex items-center justify-between rounded-lg bg-white dark:bg-[#3A3A3A] px-3 py-2 border border-slate-200 dark:border-slate-700">
                     <div>
@@ -752,6 +838,8 @@ export default function BookingPaymentPage() {
                 smsText={smsText}
                 verifying={verifying}
                 refreshing={refreshing}
+                isPendingVerification={isPendingVerification}
+                claimedReceiptCode={claimedReceiptCode}
                 syncError={syncError}
                 errorMsg={errorMsg}
                 onRefreshStatus={handleManualRefresh}

@@ -2,6 +2,7 @@ import { getToken, refreshAccessToken } from '@/lib/auth';
 
 export type BookingStatus =
   | 'PENDING'
+  | 'PENDING_VERIFICATION'
   | 'PAYMENT_RECEIVED'
   | 'CONFIRMED'
   | 'EXPIRED'
@@ -10,6 +11,35 @@ export type BookingStatus =
   | 'CHECKED_IN';
 
 export type TicketStatus = 'ISSUED' | 'CHECKED_IN' | 'SCANNED' | 'REVOKED';
+
+export type MpesaVerificationStatus = 'CONFIRMED' | 'PENDING_VERIFICATION';
+
+export interface VerifyMpesaSmsResponse {
+  status: MpesaVerificationStatus;
+  message: string;
+  redirectTo?: string;
+  receiptCode?: string;
+  mismatchReason?: string | null;
+  booking?: Partial<BookingRecord>;
+}
+
+export class BookingsApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly details?: unknown;
+
+  constructor(
+    message: string,
+    status: number,
+    options?: { code?: string; details?: unknown },
+  ) {
+    super(message);
+    this.name = 'BookingsApiError';
+    this.status = status;
+    this.code = options?.code;
+    this.details = options?.details;
+  }
+}
 
 export interface CreateBookingPayload {
   eventId: string;
@@ -94,6 +124,8 @@ export interface BookingRecord {
   unitPriceKes: number;
   totalAmountKes: number;
   status: BookingStatus;
+  claimedReceiptCode?: string | null;
+  verificationNote?: string | null;
   expiresAt: string;
   confirmedAt?: string | null;
   cancelledAt?: string | null;
@@ -192,14 +224,25 @@ async function request<T>(
   }
 
   if (!response.ok) {
-    const parsed = data as { message?: string | string[] } | null;
+    const parsed =
+      data && typeof data === 'object'
+        ? (data as {
+            message?: string | string[];
+            code?: string;
+            error?: string;
+          })
+        : null;
     const message =
       (parsed &&
         (Array.isArray(parsed.message)
           ? parsed.message.join(', ')
           : parsed.message)) ||
+      parsed?.error ||
       `Request failed (${response.status})`;
-    throw new Error(message);
+    throw new BookingsApiError(message, response.status, {
+      code: parsed?.code,
+      details: data,
+    });
   }
 
   return data as T;
@@ -224,6 +267,13 @@ export const bookingsApi = {
 
   getBookingById(id: string): Promise<BookingRecord> {
     return request<BookingRecord>(`/bookings/${encodeURIComponent(id)}`);
+  },
+
+  refreshBookingStatus(id: string): Promise<BookingRecord> {
+    return request<BookingRecord>(
+      `/bookings/${encodeURIComponent(id)}?sync=1`,
+      { cache: 'no-store' },
+    );
   },
 
   cancelBooking(
@@ -259,12 +309,11 @@ export const bookingsApi = {
     });
   },
 
-  // 🔥 NEW: Verify M-Pesa SMS
   verifyMpesaSms(
     bookingId: string,
     smsText: string,
-  ): Promise<{ status: string; message: string; redirectTo: string }> {
-    return request<{ status: string; message: string; redirectTo: string }>(
+  ): Promise<VerifyMpesaSmsResponse> {
+    return request<VerifyMpesaSmsResponse>(
       `/bookings/${encodeURIComponent(bookingId)}/verify-sms`,
       {
         method: 'POST',
