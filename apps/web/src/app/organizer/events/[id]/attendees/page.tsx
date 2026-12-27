@@ -14,7 +14,7 @@ interface TicketEntry {
 }
 
 interface TierDetail {
-  name: string;
+  name?: string;
   isGroupSubgroup?: boolean;
   groupCategory?: string | null;
   occupantsPerUnit?: number | null;
@@ -22,7 +22,7 @@ interface TierDetail {
 }
 
 interface AttendeeBookingItem extends BookingRecord {
-  ticketTier: TierDetail;
+  ticketTier?: TierDetail | null;
   eTickets?: TicketEntry[];
   eTicket?: TicketEntry | null;
 }
@@ -31,9 +31,15 @@ interface ListEventBookingsResponse {
   items?: AttendeeBookingItem[];
 }
 
+function toSafeNumber(value: unknown, fallback = 0): number {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
 function formatKes(amount: number): string {
-  if (amount === 0) return 'FREE';
-  return `KES ${amount.toLocaleString('en-KE')}`;
+  const safeAmount = toSafeNumber(amount, 0);
+  if (safeAmount === 0) return 'FREE';
+  return `KES ${safeAmount.toLocaleString('en-KE')}`;
 }
 
 function formatDateTime(iso?: string | null): string {
@@ -47,7 +53,9 @@ function formatDateTime(iso?: string | null): string {
 }
 
 function getBookingSeats(b: AttendeeBookingItem): number {
-  return b.occupantsCount && b.occupantsCount > 0 ? b.occupantsCount : b.quantity;
+  const occupants = toSafeNumber(b.occupantsCount, 0);
+  if (occupants > 0) return occupants;
+  return Math.max(0, toSafeNumber(b.quantity, 0));
 }
 
 function getTicketsForBooking(b: AttendeeBookingItem): TicketEntry[] {
@@ -68,7 +76,10 @@ export default function EventAttendeesPage() {
   const [error, setError] = useState<string | null>(null);
 
   const loadAttendees = useCallback(async () => {
-    if (!eventId) return;
+    if (!eventId) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -115,8 +126,16 @@ export default function EventAttendeesPage() {
         },
         body: JSON.stringify({ ticketCode: raw, eventId }),
       });
-      const data: { alreadyCheckedIn?: boolean; message?: string } =
-        await resp.json();
+
+      let data: { alreadyCheckedIn?: boolean; message?: string } = {};
+      const contentType = resp.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        data = (await resp.json()) as {
+          alreadyCheckedIn?: boolean;
+          message?: string;
+        };
+      }
+
       if (!resp.ok) {
         throw new Error(data?.message || 'Check-in failed');
       }
@@ -146,7 +165,7 @@ export default function EventAttendeesPage() {
       const name = b.attendee?.fullName?.toLowerCase() ?? '';
       const email = b.attendee?.email?.toLowerCase() ?? '';
       const phone = b.attendee?.phone?.toLowerCase() ?? '';
-      const ref = b.bookingReference.toLowerCase();
+      const ref = (b.bookingReference ?? '').toLowerCase();
       const tierLabel = [
         b.ticketTier?.name ?? '',
         b.ticketTier?.groupCategory ?? '',
@@ -178,7 +197,7 @@ export default function EventAttendeesPage() {
       totalTickets += seats;
       if (b.status === 'CONFIRMED' || b.status === 'CHECKED_IN') {
         confirmedTickets += seats;
-        grossKes += b.totalAmountKes;
+        grossKes += toSafeNumber(b.totalAmountKes, 0);
       }
     }
 
@@ -333,6 +352,7 @@ export default function EventAttendeesPage() {
                 const seats = getBookingSeats(b);
                 const tier = b.ticketTier;
                 const ticketList = getTicketsForBooking(b);
+                const qty = toSafeNumber(b.quantity, 0);
 
                 return (
                   <tr
@@ -353,8 +373,8 @@ export default function EventAttendeesPage() {
                     </td>
                     <td className="py-3.5 px-4 text-slate-800 dark:text-slate-200">
                       <div>
-                        {b.quantity}x {tier.name}
-                        {tier.isGroupSubgroup
+                        {qty}x {tier?.name || 'Tier'}
+                        {tier?.isGroupSubgroup
                           ? ` (${tier.groupCategory || 'GROUP'} • ${seats} guests)`
                           : ' (Individual)'}
                       </div>

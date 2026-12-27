@@ -1,9 +1,11 @@
 'use client';
 
+import { useEffect, useState } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { Calendar, Ticket, Heart, Bell } from 'lucide-react';
 import { useAuth } from '@/lib/useAuth';
+import { bookingsApi } from '@/lib/bookingsApi';
 import { Button } from '@/components/ui';
 
 const ProtectedRoute = dynamic(
@@ -11,7 +13,7 @@ const ProtectedRoute = dynamic(
   {
     ssr: false,
     loading: () => (
-      <main className="min-h-screen bg-light dark:bg-slate-950 py-10 md:py-16">
+      <div className="min-h-screen bg-light dark:bg-slate-950 py-10 md:py-16">
         <div className="container-fluid space-y-6 animate-pulse">
           <div className="h-9 w-64 rounded-lg bg-slate-200 dark:bg-slate-800" />
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -23,36 +25,49 @@ const ProtectedRoute = dynamic(
             ))}
           </div>
         </div>
-      </main>
+      </div>
     ),
   },
 );
 
-const STAT_CARDS = [
-  { label: 'My Tickets', value: '0', icon: Ticket, href: '/tickets' },
-  { label: 'Bookings', value: '0', icon: Calendar, href: '/bookings' },
-  { label: 'Wishlist', value: '0', icon: Heart, href: '/wishlist' },
-  { label: 'Notifications', value: '0', icon: Bell, href: '/notifications' },
-] as const;
+interface DashboardCounts {
+  tickets: number;
+  bookings: number;
+  wishlist: number;
+  notifications: number;
+}
 
-function DashboardStatsGridImpl() {
+function DashboardStatsGrid({
+  counts,
+  loading,
+}: {
+  counts: DashboardCounts;
+  loading: boolean;
+}) {
+  const cards = [
+    { label: 'My Tickets', value: counts.tickets, icon: Ticket, href: '/tickets' },
+    { label: 'Bookings', value: counts.bookings, icon: Calendar, href: '/bookings' },
+    { label: 'Wishlist', value: counts.wishlist, icon: Heart, href: '/wishlist' },
+    { label: 'Notifications', value: counts.notifications, icon: Bell, href: '/notifications' },
+  ] as const;
+
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
-      {STAT_CARDS.map((stat) => {
+      {cards.map((stat) => {
         const Icon = stat.icon;
         return (
           <Link
             key={stat.label}
             href={stat.href}
-            className="bg-white dark:bg-slate-900 rounded-2xl border border-border dark:border-slate-800 p-5 hover:shadow-card-hover hover:-translate-y-1 transition-all"
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 hover:shadow-card-hover hover:-translate-y-1 transition-all"
           >
             <div className="w-10 h-10 rounded-xl bg-brand-gradient flex items-center justify-center mb-3">
               <Icon className="w-5 h-5 text-white" />
             </div>
-            <div className="text-2xl font-bold text-dark dark:text-slate-100 mb-1">
-              {stat.value}
+            <div className="text-2xl font-bold text-slate-900 dark:text-slate-100 mb-1">
+              {loading ? '—' : stat.value}
             </div>
-            <div className="text-xs font-medium text-gray uppercase tracking-wide">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">
               {stat.label}
             </div>
           </Link>
@@ -62,64 +77,90 @@ function DashboardStatsGridImpl() {
   );
 }
 
-const DashboardStatsGrid = dynamic(
-  () => Promise.resolve(DashboardStatsGridImpl),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
-        {Array.from({ length: 4 }).map((_, idx) => (
-          <div
-            key={idx}
-            className="h-32 rounded-2xl bg-white dark:bg-slate-900 border border-border dark:border-slate-800 p-5 animate-pulse"
-          />
-        ))}
-      </div>
-    ),
-  },
-);
-
 function DashboardContent() {
   const { user } = useAuth();
+  const [counts, setCounts] = useState<DashboardCounts>({
+    tickets: 0,
+    bookings: 0,
+    wishlist: 0,
+    notifications: 0,
+  });
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const list = await bookingsApi.listMyBookings();
+        if (!active) return;
+        const ticketTotal = list.reduce((sum, b) => {
+          if (Array.isArray(b.eTickets) && b.eTickets.length > 0) {
+            return sum + b.eTickets.length;
+          }
+          return sum + (b.eTicket ? 1 : 0);
+        }, 0);
+        setCounts((prev) => ({
+          ...prev,
+          bookings: list.length,
+          tickets: ticketTotal,
+        }));
+      } catch {
+        // Keep zero defaults on transient fetch error
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   return (
-    <main className="min-h-screen bg-light dark:bg-slate-950 py-10 md:py-16">
+    <div className="py-10 md:py-16">
       <div className="container-fluid">
         <div className="mb-8">
           <h1 className="heading-display heading-md text-brand-gradient mb-2">
             Welcome back{user?.fullName ? `, ${user.fullName.split(' ')[0]}` : ''}
           </h1>
-          <p className="text-gray">
+          <p className="text-slate-600 dark:text-slate-400">
             Here&apos;s what&apos;s happening with your events.
           </p>
         </div>
 
-        <DashboardStatsGrid />
+        <DashboardStatsGrid counts={counts} loading={loading} />
 
-        {/* Empty state CTA */}
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-border dark:border-slate-800 p-8 text-center">
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 text-center">
           <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-brand-gradient flex items-center justify-center">
             <Calendar className="w-8 h-8 text-white" />
           </div>
-          <h3 className="font-bold text-lg text-dark dark:text-slate-100 mb-2">
+          <h2 className="font-bold text-lg text-slate-900 dark:text-slate-100 mb-2">
             Discover your first event
-          </h3>
-          <p className="text-sm text-gray mb-6 max-w-md mx-auto">
+          </h2>
+          <p className="text-sm text-slate-600 dark:text-slate-400 mb-6 max-w-md mx-auto">
             Browse events across Kenya and book your next experience.
           </p>
-          <Link href="/events" className="inline-block">
-            <Button
-              type="button"
-              variant="primary"
-              size="lg"
-              className="gap-2 px-6 py-3 rounded-full bg-coddy-blue hover:bg-coddy-blue-hover text-white border-none text-sm font-semibold"
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <Link href="/events">
+              <Button
+                type="button"
+                variant="primary"
+                size="lg"
+                className="gap-2 px-6 py-3 rounded-full bg-coddy-blue hover:bg-coddy-blue-hover text-white border-none text-sm font-semibold"
+              >
+                Browse Events
+              </Button>
+            </Link>
+            <Link
+              href="/bookings"
+              className="px-6 py-3 rounded-full border border-slate-300 dark:border-slate-700 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:border-gold transition-colors"
             >
-              Browse Events
-            </Button>
-          </Link>
+              Manage Bookings
+            </Link>
+          </div>
         </div>
       </div>
-    </main>
+    </div>
   );
 }
 

@@ -104,20 +104,23 @@ export class OrganizerEventsService {
       );
     }
 
-    const ticketSeatCapacity = dto.ticketTiers.reduce((total, tier: any) => {
-      const groupInfo = this.normalizeTierGroupFields(tier);
-      return total + tier.quantityTotal * groupInfo.occupantsPerUnit;
-    }, 0);
+    const ticketSeatCapacity = (dto.ticketTiers ?? []).reduce(
+      (total, tier: any) => {
+        const groupInfo = this.normalizeTierGroupFields(tier);
+        const qty = Number(tier.quantityTotal ?? 0);
+        return total + qty * groupInfo.occupantsPerUnit;
+      },
+      0,
+    );
 
     const requestedTotalTickets =
       (dto as any).totalTicketsAvailable ??
       dto.maxAttendees ??
       ticketSeatCapacity;
-    const eventCapacity = Math.max(
-      dto.maxAttendees ?? requestedTotalTickets,
-      requestedTotalTickets,
-      ticketSeatCapacity,
-    );
+
+    // Use the explicit attendee cap when provided; only fall back to seat capacity
+    // when maxAttendees is omitted so group/bundle multipliers don't falsely trip the plan cap.
+    const eventCapacity = dto.maxAttendees ?? requestedTotalTickets;
 
     if (
       activeSub.plan.maxAttendeesEvent !== null &&
@@ -141,6 +144,7 @@ export class OrganizerEventsService {
       const eventsThisMonth = await this.prisma.event.count({
         where: {
           organizerId,
+          status: { notIn: ['CANCELLED'] },
           createdAt: { gte: startOfMonth, lt: startOfNextMonth },
         },
       });
@@ -172,7 +176,10 @@ export class OrganizerEventsService {
         startsAt: new Date(dto.startsAt),
         endsAt: new Date(dto.endsAt),
         maxAttendees: dto.maxAttendees ?? requestedTotalTickets,
-        totalTicketsAvailable: requestedTotalTickets,
+        totalTicketsAvailable: Math.max(
+          requestedTotalTickets,
+          ticketSeatCapacity,
+        ),
         allowGroupBookings: Boolean((dto as any).allowGroupBookings),
         isFeatured: dto.isFeatured ?? false,
         eventFeatures: dto.eventFeatures ?? [],
