@@ -12,30 +12,6 @@ export type BookingStatus =
 
 export type TicketStatus = 'ISSUED' | 'CHECKED_IN' | 'SCANNED' | 'REVOKED';
 
-export type VerificationAttemptStatus = 'PENDING' | 'CONFIRMED' | 'TIMED_OUT' | 'REJECTED';
-
-/**
- * Response from POST /bookings/:id/verify-sms and
- * GET /bookings/:id/verify-payment/:attemptId.
- *
- * - PENDING     → 60s window started; poll `pollUrl`
- * - CONFIRMED   → payment matched, tickets issued, redirect
- * - TIMED_OUT   → 60s elapsed, no ledger match (retryable)
- * - REJECTED    → SMS rejected (wrong destination/amount/etc.)
- */
-export interface VerificationAttemptResponse {
-  attemptId: string;
-  status: VerificationAttemptStatus;
-  expiresAt: string;
-  message: string;
-  pollUrl?: string;
-  retryable?: boolean;
-  redirectTo?: string;
-  receiptCode?: string;
-  mismatchReason?: string | null;
-  booking?: Partial<BookingRecord>;
-}
-
 export class BookingsApiError extends Error {
   readonly status: number;
   readonly code?: string;
@@ -134,6 +110,7 @@ export interface BookingPaymentSummary {
   amountKes: number;
   status: string;
   mpesaReceipt?: string | null;
+  billReference?: string | null;
   checkoutRequestId?: string | null;
   failureReason?: string | null;
   method?: string;
@@ -410,7 +387,9 @@ export const bookingsApi = {
   },
 
   getBookingPaymentInfo(id: string): Promise<BookingPaymentInfo> {
-    return request<BookingPaymentInfo>(`/bookings/${encodeURIComponent(id)}/payment-info`);
+    return request<BookingPaymentInfo>(`/bookings/${encodeURIComponent(id)}/payment-info`, {
+      cache: 'no-store',
+    });
   },
 
   initiateTicketStkPush(id: string, phoneNumber: string): Promise<TicketStkInitiationResponse> {
@@ -462,42 +441,6 @@ export const bookingsApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
-  },
-
-  /**
-   * Submit the M-Pesa SMS for verification.
-   *
-   * Returns immediately:
-   *   - CONFIRMED  → payment matched, tickets issued, `redirectTo` set
-   *   - PENDING    → 60s window started, poll `pollUrl`
-   *   - TIMED_OUT  → window elapsed, retryable
-   *   - REJECTED   → SMS rejected (specific message in `message`)
-   *
-   * Validation errors (wrong destination, short amount, receipt already
-   * claimed) throw BookingsApiError with 400/409 and a specific message.
-   */
-  verifyMpesaSms(bookingId: string, smsText: string): Promise<VerificationAttemptResponse> {
-    return request<VerificationAttemptResponse>(
-      `/bookings/${encodeURIComponent(bookingId)}/verify-sms`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ smsText }),
-      },
-    );
-  },
-
-  /**
-   * Poll a verification attempt started by `verifyMpesaSms`.
-   * Frontend polls this every ~3s for up to 60s.
-   */
-  getVerificationAttempt(
-    bookingId: string,
-    attemptId: string,
-  ): Promise<VerificationAttemptResponse> {
-    return request<VerificationAttemptResponse>(
-      `/bookings/${encodeURIComponent(bookingId)}/verify-payment/${encodeURIComponent(attemptId)}`,
-      { cache: 'no-store' },
-    );
   },
 
   getPaymentEvents(bookingId: string): Promise<PaymentEventRecord[]> {
