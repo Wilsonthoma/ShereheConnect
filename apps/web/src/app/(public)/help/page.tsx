@@ -1,14 +1,14 @@
 ﻿'use client';
 
 import { useState } from 'react';
-import Link from 'next/link';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
+import { Card, CardBody, CardGrid } from '@/components/ui/Card';
+import { Input } from '@/components/ui/Input';
 
 interface HelpTopic {
   id: string;
   titleKey: 'help.ticketsTitle' | 'help.paymentsTitle' | 'help.accountTitle' | 'help.faqTitle';
   descKey: 'help.ticketsDesc' | 'help.paymentsDesc' | 'help.accountDesc' | 'help.faqDesc';
-  href: string;
 }
 
 const HELP_TOPICS: HelpTopic[] = [
@@ -16,25 +16,21 @@ const HELP_TOPICS: HelpTopic[] = [
     id: 'tickets',
     titleKey: 'help.ticketsTitle',
     descKey: 'help.ticketsDesc',
-    href: '/tickets',
   },
   {
     id: 'payments',
     titleKey: 'help.paymentsTitle',
     descKey: 'help.paymentsDesc',
-    href: '/bookings',
   },
   {
     id: 'account',
     titleKey: 'help.accountTitle',
     descKey: 'help.accountDesc',
-    href: '/settings',
   },
   {
     id: 'faq',
     titleKey: 'help.faqTitle',
     descKey: 'help.faqDesc',
-    href: '/faq',
   },
 ];
 
@@ -42,53 +38,58 @@ export default function HelpPage() {
   const { t } = useLanguage();
   const [query, setQuery] = useState('');
 
-  const normalizedQuery = query.trim().toLowerCase();
   const filteredTopics = HELP_TOPICS.filter((topic) => {
-    if (!normalizedQuery) return true;
-    const title = t(topic.titleKey).toLowerCase();
-    const desc = t(topic.descKey).toLowerCase();
-    return title.includes(normalizedQuery) || desc.includes(normalizedQuery);
+    const q = query.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      t(topic.titleKey).toLowerCase().includes(q) ||
+      t(topic.descKey).toLowerCase().includes(q)
+    );
   });
 
   return (
-    <div className="container-fluid py-12 md:py-16">
-      <div className="max-w-3xl mb-8">
-        <h1 className="text-3xl md:text-4xl font-extrabold tracking-tight text-slate-900 dark:text-white mb-3">
-          {t('nav.helpCenter')}
-        </h1>
-        <p className="text-base md:text-lg text-slate-600 dark:text-slate-300 mb-6">
-          {t('help.subtitle')}
-        </p>
+    <section className="min-h-[calc(100dvh-4rem)] md:min-h-[calc(100dvh-70px)] bg-slate-50 dark:bg-[#2B2B2B] text-slate-900 dark:text-white transition-colors duration-300 py-12 md:py-16">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="max-w-3xl mb-10">
+          <h1 className="heading-display text-3xl sm:text-4xl lg:text-5xl text-brand-gradient leading-[1.12] tracking-tight mb-3">
+            {t('nav.helpCenter')}
+          </h1>
+          <p className="text-base md:text-lg text-slate-600 dark:text-slate-300 mb-6">
+            {t('help.subtitle')}
+          </p>
 
-        <label htmlFor="help-search" className="sr-only">
-          {t('help.searchLabel')}
-        </label>
-        <input
-          id="help-search"
-          type="search"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder={t('help.searchPlaceholder')}
-          className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-3 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-gold"
-        />
-      </div>
+          <Input
+            id="help-search"
+            type="search"
+            label={t('help.searchLabel')}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={t('help.searchPlaceholder')}
+            fullWidth={false}
+            className="max-w-xl"
+          />
+        </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-4xl">
-        {filteredTopics.map((topic) => (
-          <Link
-            key={topic.id}
-            href={topic.href}
-            className="block rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 hover:border-gold transition-colors"
-          >
-            <h2 className="text-lg font-bold text-slate-900 dark:text-white mb-2">
-              {t(topic.titleKey)}
-            </h2>
-            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              {t(topic.descKey)}
-            </p>
-          </Link>
-        ))}
+        <CardGrid columns={2}>
+          {filteredTopics.map((topic) => (
+            <Card
+              key={topic.id}
+              hoverable
+              padding="lg"
+              className="bg-white dark:bg-[#3A3A3A] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+            >
+              <CardBody>
+                <h2 className="text-lg font-bold text-slate-900 dark:text-white mb-2">
+                  {t(topic.titleKey)}
+                </h2>
+                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {t(topic.descKey)}
+                </p>
+              </CardBody>
+            </Card>
+          ))}
+        </CardGrid>
       </div>
-    </div>
+    </section>
   );
 }

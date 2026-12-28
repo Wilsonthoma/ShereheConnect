@@ -1,27 +1,33 @@
 'use client';
 
-import Link from 'next/link';
-import { Button } from '@/components/ui';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
+import { Card, CardBody, CardFooter, CardGrid } from '@/components/ui/Card';
 
-const STORIES = [
+interface StoryItem {
+  id: string;
+  nameKey: 'stories.story1.name' | 'stories.story2.name' | 'stories.story3.name';
+  quoteKey: 'stories.story1.quote' | 'stories.story2.quote' | 'stories.story3.quote';
+  roleKey: 'stories.story1.role' | 'stories.story2.role' | 'stories.story3.role';
+}
+
+const STORIES: StoryItem[] = [
   {
-    name: 'Nairobi Sound & Culture Collective',
-    role: 'Music & Arts Organizer',
-    quote:
-      'Clear booking references and fast gate check-ins kept entry moving smoothly even during peak arrival hours.',
+    id: 'story-1',
+    nameKey: 'stories.story1.name',
+    quoteKey: 'stories.story1.quote',
+    roleKey: 'stories.story1.role',
   },
   {
-    name: 'Rift Valley Tech & Product Meetup',
-    role: 'Conference Host',
-    quote:
-      'Attendees could discover sessions, reserve tickets quickly, and view pass details without friction.',
+    id: 'story-2',
+    nameKey: 'stories.story2.name',
+    quoteKey: 'stories.story2.quote',
+    roleKey: 'stories.story2.role',
   },
   {
-    name: 'Wanjiku M.',
-    role: 'Event Attendee',
-    quote:
-      'Having my bookings and e-tickets in one place—and switching between English and Kiswahili—makes attending events easy.',
+    id: 'story-3',
+    nameKey: 'stories.story3.name',
+    quoteKey: 'stories.story3.quote',
+    roleKey: 'stories.story3.role',
   },
 ];
 
@@ -29,83 +35,42 @@ export default function CustomerStoriesPage() {
   const { t } = useLanguage();
 
   return (
-    <main className="min-h-screen bg-slate-50 dark:bg-[#2B2B2B] transition-colors">
-      <section className="relative overflow-hidden bg-gradient-to-b from-[#E0F2FE]/60 via-slate-50 to-slate-50 dark:from-[#1E293B]/75 dark:via-[#2B2B2B] dark:to-[#2B2B2B] py-12 md:py-16">
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#29ABE2]/10 via-transparent to-[#1A8CC4]/10"
-        />
-
-        <div className="container-fluid max-w-4xl relative text-center space-y-4">
-          <p className="text-xs font-bold uppercase tracking-widest text-[#1A8CC4] dark:text-[#29ABE2]">
-          </p>
-          <h1 className="text-4xl sm:text-5xl text-slate-900 dark:text-white leading-tight">
-            {t('footer.customerStories')}
+    <section className="min-h-[calc(100dvh-4rem)] md:min-h-[calc(100dvh-70px)] bg-slate-50 dark:bg-[#2B2B2B] text-slate-900 dark:text-white transition-colors duration-300 py-12 md:py-16">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="max-w-3xl mb-10">
+          <h1 className="heading-display text-3xl sm:text-4xl lg:text-5xl text-brand-gradient leading-[1.12] tracking-tight mb-3">
+            {t('nav.customerStories')}
           </h1>
-          <p className="text-base sm:text-lg text-slate-600 dark:text-slate-300 max-w-2xl mx-auto leading-relaxed">
-            {t('blog.subtitle')}
+          <p className="text-base md:text-lg text-slate-600 dark:text-slate-300">
+            {t('stories.subtitle')}
           </p>
         </div>
-      </section>
 
-      <section className="py-10 md:py-14">
-        <div className="container-fluid max-w-7xl space-y-8">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            {STORIES.map((story) => (
-              <article
-                key={story.name}
-                className="rounded-2xl bg-white dark:bg-[#3A3A3A] border border-slate-200/80 dark:border-slate-700 p-6 shadow-sm flex flex-col justify-between gap-4 transition-colors"
-              >
-                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                  “{story.quote}”
+        <CardGrid columns={3}>
+          {STORIES.map((story) => (
+            <Card
+              key={story.id}
+              hoverable
+              padding="lg"
+              className="flex flex-col justify-between bg-white dark:bg-[#3A3A3A] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+            >
+              <CardBody>
+                <p className="text-sm md:text-base text-slate-600 dark:text-slate-300 italic leading-relaxed">
+                  &ldquo;{t(story.quoteKey)}&rdquo;
                 </p>
-                <div className="pt-4 border-t border-slate-100 dark:border-slate-700">
-                  <p className="text-sm font-bold text-slate-900 dark:text-white">
-                    {story.name}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    {story.role}
-                  </p>
-                </div>
-              </article>
-            ))}
-          </div>
-
-          <div className="rounded-2xl bg-white dark:bg-[#3A3A3A] border border-slate-200/80 dark:border-slate-700 p-6 md:p-8 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 transition-colors">
-            <div className="space-y-1">
-              <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                {t('about.ctaTitle')}
-              </h2>
-              <p className="text-sm text-slate-600 dark:text-slate-300">
-                {t('about.ctaBody')}
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-3 shrink-0">
-              <Link href="/organizers">
-                <Button
-                  type="button"
-                  variant="primary"
-                  size="md"
-                  className="bg-coddy-blue hover:bg-coddy-blue-hover text-white border-none rounded-full px-6"
-                >
-                  {t('nav.forOrganizers')}
-                </Button>
-              </Link>
-              <Link href="/events">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="md"
-                  className="rounded-full px-6"
-                >
-                  {t('footer.browseEvents')}
-                </Button>
-              </Link>
-            </div>
-          </div>
-        </div>
-      </section>
-    </main>
+              </CardBody>
+              <CardFooter className="border-slate-200 dark:border-slate-700">
+                <p className="font-bold text-slate-900 dark:text-white">
+                  {t(story.nameKey)}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {t(story.roleKey)}
+                </p>
+              </CardFooter>
+            </Card>
+          ))}
+        </CardGrid>
+      </div>
+    </section>
   );
 }
-

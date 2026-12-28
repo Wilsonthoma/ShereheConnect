@@ -2,6 +2,8 @@
 
 import Link from 'next/link';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
+import { Button } from '@/components/ui/Button';
+import { Card, CardBody } from '@/components/ui/Card';
 
 interface CareerRole {
   id: string;
@@ -35,39 +37,44 @@ export default function CareersPage() {
   const { t } = useLanguage();
 
   return (
-    <div className="container-fluid py-12 md:py-16">
-      <div className="max-w-3xl mb-10">
-        <h1 className="text-3xl md:text-4xl font-extrabold tracking-tight text-slate-900 dark:text-white mb-3">
-          {t('nav.careers')}
-        </h1>
-        <p className="text-base md:text-lg text-slate-600 dark:text-slate-300">
-          {t('careers.subtitle')}
-        </p>
-      </div>
+    <section className="min-h-[calc(100dvh-4rem)] md:min-h-[calc(100dvh-70px)] bg-slate-50 dark:bg-[#2B2B2B] text-slate-900 dark:text-white transition-colors duration-300 py-12 md:py-16">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="max-w-3xl mb-10">
+          <h1 className="heading-display text-3xl sm:text-4xl lg:text-5xl text-brand-gradient leading-[1.12] tracking-tight mb-3">
+            {t('nav.careers')}
+          </h1>
+          <p className="text-base md:text-lg text-slate-600 dark:text-slate-300">
+            {t('careers.subtitle')}
+          </p>
+        </div>
 
-      <div className="max-w-4xl space-y-4">
-        {ROLES.map((role) => (
-          <div
-            key={role.id}
-            className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6"
-          >
-            <div>
-              <h2 className="text-lg font-bold text-slate-900 dark:text-white mb-1">
-                {t(role.titleKey)}
-              </h2>
-              <p className="text-sm text-slate-500 dark:text-slate-400">
-                {t(role.locationKey)} · {t(role.typeKey)}
-              </p>
-            </div>
-            <Link
-              href="/contact"
-              className="inline-flex items-center justify-center rounded-full bg-brand-gradient px-5 py-2.5 text-sm font-semibold text-white hover:-translate-y-0.5 hover:shadow-lg transition-all shrink-0"
+        <div className="max-w-4xl space-y-4">
+          {ROLES.map((role) => (
+            <Card
+              key={role.id}
+              hoverable
+              padding="lg"
+              className="bg-white dark:bg-[#3A3A3A] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
             >
-              {t('careers.apply')}
-            </Link>
-          </div>
-        ))}
+              <CardBody className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900 dark:text-white mb-1">
+                    {t(role.titleKey)}
+                  </h2>
+                  <p className="text-sm text-slate-600 dark:text-slate-300">
+                    {t(role.locationKey)} · {t(role.typeKey)}
+                  </p>
+                </div>
+                <Link href="/contact" tabIndex={-1} className="shrink-0">
+                  <Button variant="primary" size="md">
+                    {t('careers.apply')}
+                  </Button>
+                </Link>
+              </CardBody>
+            </Card>
+          ))}
+        </div>
       </div>
-    </div>
+    </section>
   );
 }
