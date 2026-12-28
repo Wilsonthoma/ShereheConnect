@@ -60,6 +60,23 @@ export class BookingsController {
     return this.bookingsService.checkInTicket(user.id, user.role, dto);
   }
 
+  /**
+   * Fix 8 — chronological payment event log for a booking.
+   * MUST be declared before the `@Get(':id')` route below, otherwise
+   * `:id/events` would be captured by `:id` with id = "abc/events".
+   */
+  @Get(':id/events')
+  getBookingPaymentEvents(
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+  ) {
+    return this.bookingsService.getBookingPaymentEvents(
+      id,
+      user.id,
+      user.role,
+    );
+  }
+
   @Get(':id')
   getBookingById(@CurrentUser() user: any, @Param('id') id: string) {
     return this.bookingsService.getBookingById(id, user.id, user.role);

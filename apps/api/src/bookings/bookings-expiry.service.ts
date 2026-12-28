@@ -56,7 +56,9 @@ export class BookingsExpiryService {
       const seatsByTier = new Map<string, number>();
       for (const b of expired) {
         const seats =
-          b.occupantsCount && b.occupantsCount > 0 ? b.occupantsCount : b.quantity;
+          b.occupantsCount && b.occupantsCount > 0
+            ? b.occupantsCount
+            : b.quantity;
         seatsByTier.set(
           b.ticketTierId,
           (seatsByTier.get(b.ticketTierId) ?? 0) + seats,
@@ -64,6 +66,11 @@ export class BookingsExpiryService {
       }
 
       for (const [tierId, seats] of seatsByTier.entries()) {
+        // Lock the tier row first so concurrent releases / confirms
+        // serialize cleanly (matches BookingsService.releaseReservation).
+        await tx.$executeRaw`
+          SELECT id FROM ticket_tiers WHERE id = ${tierId}::uuid FOR UPDATE
+        `;
         await tx.$executeRaw`
           UPDATE ticket_tiers
           SET quantity_reserved = GREATEST(0, quantity_reserved - ${seats}),
@@ -71,6 +78,26 @@ export class BookingsExpiryService {
               updated_at = NOW()
           WHERE id = ${tierId}::uuid
         `;
+      }
+
+      // Log a BOOKING_EXPIRED event for each expired booking so
+      // GET /bookings/:id/events shows the transition.
+      for (const b of expired) {
+        await tx.paymentEvent
+          .create({
+            data: {
+              bookingId: b.id,
+              eventType: 'BOOKING_EXPIRED',
+              source: 'SYSTEM',
+              reason: 'Hold expired before payment confirmation',
+              metadata: {
+                ticketTierId: b.ticketTierId,
+                quantity: b.quantity,
+                occupantsCount: b.occupantsCount,
+              },
+            },
+          })
+          .catch(() => undefined);
       }
 
       return updated.count;

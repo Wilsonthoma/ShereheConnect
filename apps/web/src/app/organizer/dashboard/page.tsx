@@ -42,6 +42,7 @@ export default function OrganizerDashboardPage() {
 
   return (
     <div className="space-y-6">
+      {/* ── 1. Greeting ───────────────────────────────────────── */}
       <div>
         <h2 className="heading-display text-2xl md:text-3xl text-slate-800 dark:text-slate-100 mb-2">
           Welcome to your dashboard
@@ -51,7 +52,7 @@ export default function OrganizerDashboardPage() {
         </p>
       </div>
 
-      {/* Verification banner */}
+      {/* ── 2. Verification first — this is the primary action ── */}
       {needsVerification && (
         <div
           className={`rounded-2xl p-5 border ${
@@ -90,8 +91,6 @@ export default function OrganizerDashboardPage() {
                   ? 'Your verification was rejected'
                   : kycStatus === 'PENDING'
                   ? 'Verification pending review'
-                  : kycStatus === 'SUSPENDED'
-                  ? 'Account suspended'
                   : 'Complete your verification to start hosting events'}
               </h3>
               <p
@@ -113,7 +112,6 @@ export default function OrganizerDashboardPage() {
                 </p>
               )}
 
-              {/* Only show button if they need to take action */}
               {kycStatus !== 'PENDING' && (
                 <Link
                   href="/organizer/onboarding"
@@ -132,6 +130,7 @@ export default function OrganizerDashboardPage() {
         </div>
       )}
 
+      {/* ── 3. Stats (analytics summary) ──────────────────────── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {STATS.map((stat) => {
           const Icon = stat.icon;
@@ -159,6 +158,7 @@ export default function OrganizerDashboardPage() {
         })}
       </div>
 
+      {/* ── 4. Analytics / events — last section ──────────────── */}
       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 text-center">
         <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-brand-gradient flex items-center justify-center">
           <Calendar className="w-8 h-8 text-white" />

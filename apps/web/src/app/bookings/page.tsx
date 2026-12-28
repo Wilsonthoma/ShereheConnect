@@ -6,6 +6,7 @@ import { Button } from '@/components/ui';
 import { AttendeePageShell } from '@/components/layout/AttendeePageShell';
 import {
   bookingsApi,
+  BookingsApiError,
   type BookingRecord,
   type BookingStatus,
 } from '@/lib/bookingsApi';
@@ -307,7 +308,14 @@ export default function BookingsPage() {
       });
       await loadBookings();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('bookings.error.cancel'));
+      // Fix 5 — a concurrent cancel now returns 409 with a friendly message.
+      // Show it, then refresh the list so the user sees the actual current state.
+      if (err instanceof BookingsApiError && err.status === 409) {
+        setError(err.message);
+        await loadBookings();
+      } else {
+        setError(err instanceof Error ? err.message : t('bookings.error.cancel'));
+      }
     } finally {
       setCancellingId(null);
     }

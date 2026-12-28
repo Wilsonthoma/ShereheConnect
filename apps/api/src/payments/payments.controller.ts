@@ -11,6 +11,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { C2bTicketPaymentService } from './c2b-ticket-payment.service';
 import type { C2bCallbackPayload } from './c2b-ticket-payment.service';
 import { SubscriptionsPaymentService } from './subscriptions-payment.service';
+import { InitiateSubscriptionDto } from './dto/initiate-subscription.dto';
 
 @Controller('payments')
 export class PaymentsController {
@@ -43,30 +44,9 @@ export class PaymentsController {
   @Post('subscriptions/stk-push')
   async initiateSubscriptionStkPush(
     @Req() req: { user: { id: string } },
-    @Body() body: { planId?: string; phone?: string },
+    @Body() body: InitiateSubscriptionDto,
   ) {
-    const service = this.subscriptionsPayment as unknown as {
-      initiateStkPush?: (
-        userId: string,
-        body: { planId?: string; phone?: string },
-      ) => Promise<unknown>;
-      startSubscriptionStkPush?: (
-        userId: string,
-        body: { planId?: string; phone?: string },
-      ) => Promise<unknown>;
-    };
-
-    if (typeof service.initiateStkPush === 'function') {
-      return service.initiateStkPush(req.user.id, body);
-    }
-    if (typeof service.startSubscriptionStkPush === 'function') {
-      return service.startSubscriptionStkPush(req.user.id, body);
-    }
-
-    return {
-      status: 'UNSUPPORTED',
-      message: 'Subscription STK push initiation is not implemented on this service.',
-    };
+    return this.subscriptionsPayment.initiateUpgrade(req.user.id, body);
   }
 
   @Post('mpesa/callback')

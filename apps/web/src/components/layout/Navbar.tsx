@@ -24,14 +24,7 @@ const LANGUAGES: { code: Language; label: string; shortLabel: string }[] = [
 const HOVER_CLOSE_DELAY_MS = 120;
 
 type OpenPanel = 'menu' | 'language' | 'notifications' | 'account' | null;
-type MobileSection =
-  | 'language'
-  | 'myEvents'
-  | 'account'
-  | 'company'
-  | 'help'
-  | 'organizers'
-  | null;
+type MobileSection = 'language' | 'account' | 'company' | 'help' | 'organizers' | null;
 
 export function Navbar() {
   const pathname = usePathname();
@@ -52,6 +45,7 @@ export function Navbar() {
     loggedIn && user?.role !== 'ADMIN' && user?.role !== 'ORGANIZER';
   const portalHref = user ? getHomeRoute(user.role) : '/dashboard';
 
+  /* ---------- timer helpers ---------- */
   const cancelClose = useCallback(() => {
     if (closeTimer.current) {
       clearTimeout(closeTimer.current);
@@ -70,20 +64,23 @@ export function Navbar() {
     [cancelClose],
   );
 
+  /* ---------- desktop panel control: ONE at a time ---------- */
   const closePanelImmediate = useCallback(() => {
     cancelClose();
     setOpenPanel(null);
   }, [cancelClose]);
 
-  const openMenu = useCallback(
-    (panel: OpenPanel) => {
+  // Hover: always replace whatever is open (never stack)
+  const hoverOpenPanel = useCallback(
+    (panel: Exclude<OpenPanel, null>) => {
       cancelClose();
       setOpenPanel(panel);
     },
     [cancelClose],
   );
 
-  const togglePanel = useCallback(
+  // Click: toggle same, replace different
+  const clickTogglePanel = useCallback(
     (panel: Exclude<OpenPanel, null>) => {
       cancelClose();
       setOpenPanel((prev) => (prev === panel ? null : panel));
@@ -91,25 +88,33 @@ export function Navbar() {
     [cancelClose],
   );
 
+  /* ---------- mobile accordion: ONE at a time ---------- */
+  // Same section -> close. Different section -> close current, open new.
+  const toggleMobileSection = useCallback((section: MobileSection) => {
+    setMobileSection((prev) => (prev === section ? null : section));
+  }, []);
+
+  const closeMobile = useCallback(() => {
+    setMobileOpen(false);
+    setMobileSection(null);
+  }, []);
+
   useEffect(() => {
     return () => cancelClose();
   }, [cancelClose]);
 
+  /* ---------- auth sync ---------- */
   useEffect(() => {
     const sync = () => {
       setLoggedIn(isLoggedIn());
       setUser(getUser());
     };
-
     sync();
-
     window.addEventListener('focus', sync);
     window.addEventListener('storage', sync);
     window.addEventListener('sherehe:auth-changed', sync);
     window.addEventListener('sherehe:auth-expired', sync);
-
     const interval = setInterval(sync, 60_000);
-
     return () => {
       clearInterval(interval);
       window.removeEventListener('focus', sync);
@@ -119,6 +124,7 @@ export function Navbar() {
     };
   }, []);
 
+  /* ---------- outside click & escape ---------- */
   useEffect(() => {
     const handleMouseDown = (e: MouseEvent) => {
       if (navRef.current && !navRef.current.contains(e.target as Node)) {
@@ -128,7 +134,7 @@ export function Navbar() {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         closePanelImmediate();
-        setMobileOpen(false);
+        closeMobile();
       }
     };
     document.addEventListener('mousedown', handleMouseDown);
@@ -137,8 +143,9 @@ export function Navbar() {
       document.removeEventListener('mousedown', handleMouseDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [closePanelImmediate]);
+  }, [closePanelImmediate, closeMobile]);
 
+  /* ---------- body scroll lock when mobile open ---------- */
   useEffect(() => {
     if (!mobileOpen) return;
     const scrollY = window.scrollY;
@@ -147,7 +154,6 @@ export function Navbar() {
     document.body.style.left = '0';
     document.body.style.right = '0';
     document.body.style.width = '100%';
-
     return () => {
       document.body.style.position = '';
       document.body.style.top = '';
@@ -158,13 +164,9 @@ export function Navbar() {
     };
   }, [mobileOpen]);
 
-  const toggleMobileSection = (section: MobileSection) => {
-    setMobileSection((prev) => (prev === section ? null : section));
-  };
-
   const handleLogout = () => {
     closePanelImmediate();
-    setMobileOpen(false);
+    closeMobile();
     clearAuth();
     router.replace('/login');
   };
@@ -302,86 +304,56 @@ export function Navbar() {
 
       return (
         <div className="container-fluid py-8">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 lg:gap-10">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 lg:gap-10">
             <div>
               <h4 className="text-xs font-bold uppercase tracking-wider text-gold mb-4">
                 {t('nav.myEvents')}
               </h4>
               <ul className="space-y-2.5">
                 <li>
-                  <Link
-                    href={portalHref}
-                    onClick={closePanelImmediate}
-                    className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
-                  >
+                  <Link href={portalHref} onClick={closePanelImmediate} className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors">
                     {t('nav.dashboard')}
                   </Link>
                 </li>
                 <li>
-                  <Link
-                    href="/tickets"
-                    onClick={closePanelImmediate}
-                    className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
-                  >
-                    {t('nav.myTickets')}
-                  </Link>
-                </li>
-                <li>
-                  <Link
-                    href="/bookings"
-                    onClick={closePanelImmediate}
-                    className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
-                  >
+                  <Link href="/bookings" onClick={closePanelImmediate} className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors">
                     {t('nav.myBookings')}
                   </Link>
                 </li>
                 <li>
-                  <Link
-                    href="/bookings?status=past"
-                    onClick={closePanelImmediate}
-                    className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
-                  >
+                  <Link href="/tickets" onClick={closePanelImmediate} className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors">
+                    {t('nav.myTickets')}
+                  </Link>
+                </li>
+                <li>
+                  <Link href="/bookings?status=past" onClick={closePanelImmediate} className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors">
                     {t('nav.pastEvents')}
                   </Link>
                 </li>
               </ul>
             </div>
-
             <div>
               <h4 className="text-xs font-bold uppercase tracking-wider text-gold mb-4">
                 {t('nav.account')}
               </h4>
               <ul className="space-y-2.5">
                 <li>
-                  <Link
-                    href="/profile"
-                    onClick={closePanelImmediate}
-                    className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
-                  >
+                  <Link href="/profile" onClick={closePanelImmediate} className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors">
                     {t('nav.myProfile')}
                   </Link>
                 </li>
                 <li>
-                  <Link
-                    href="/settings"
-                    onClick={closePanelImmediate}
-                    className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors"
-                  >
+                  <Link href="/settings" onClick={closePanelImmediate} className="text-sm font-semibold text-slate-600 dark:text-slate-300 hover:text-gold transition-colors">
                     {t('nav.settings')}
                   </Link>
                 </li>
               </ul>
             </div>
-
-            <div>
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="text-sm font-semibold text-red-500 hover:text-red-600 transition-colors"
-              >
-                {t('nav.logout')}
-              </button>
-            </div>
+          </div>
+          <div className="mt-8 pt-6 border-t border-slate-200 dark:border-slate-800">
+            <button type="button" onClick={handleLogout} className="text-sm font-semibold text-red-500 hover:text-red-600 transition-colors">
+              {t('nav.logout')}
+            </button>
           </div>
         </div>
       );
@@ -391,6 +363,7 @@ export function Navbar() {
   };
 
   const NAV_HEIGHT = 'h-16 md:h-[70px]';
+  const showBackdrop = Boolean(openPanel) || mobileOpen;
 
   return (
     <header
@@ -400,24 +373,17 @@ export function Navbar() {
         fixed top-0 left-0 right-0 z-50
         bg-white dark:bg-slate-950
         transition-colors
-        ${openPanel ? 'shadow-2xl' : 'shadow-sm dark:shadow-lg'}
+        ${showBackdrop ? 'shadow-2xl' : 'shadow-sm dark:shadow-lg'}
       `}
     >
       <div ref={navRef} className="relative bg-white dark:bg-slate-950">
         <div className="container-fluid">
           <div className={`relative flex items-center justify-between ${NAV_HEIGHT} gap-2 lg:gap-3`}>
+            {/* LEFT */}
             <div className="flex items-center gap-1.5 md:gap-2 lg:gap-3 min-w-0 shrink-0">
-              <Link
-                href={isAttendee ? portalHref : '/'}
-                aria-label="Sherehe Connect Home"
-                onClick={closePanelImmediate}
-                className="flex items-center shrink-0 group"
-              >
+              <Link href={isAttendee ? portalHref : '/'} aria-label="Sherehe Connect Home" onClick={closePanelImmediate} className="flex items-center shrink-0 group">
                 <div className="relative w-10 h-10 rounded-xl bg-brand-gradient flex items-center justify-center shadow-md group-hover:scale-105 group-hover:shadow-lg transition-all shrink-0">
-                  <span
-                    className="text-white text-sm font-extrabold tracking-tighter leading-none select-none"
-                    style={{ fontFamily: 'var(--font-display)' }}
-                  >
+                  <span className="text-white text-sm font-extrabold tracking-tighter leading-none select-none" style={{ fontFamily: 'var(--font-display)' }}>
                     SC
                   </span>
                 </div>
@@ -425,8 +391,8 @@ export function Navbar() {
 
               <button
                 type="button"
-                onMouseEnter={() => openMenu('menu')}
-                onClick={() => togglePanel('menu')}
+                onMouseEnter={() => hoverOpenPanel('menu')}
+                onClick={() => clickTogglePanel('menu')}
                 aria-expanded={openPanel === 'menu'}
                 className={`hidden md:flex items-center gap-1.5 px-2.5 lg:px-3 py-2 rounded-lg text-sm font-semibold transition-all shrink-0 ${
                   openPanel === 'menu'
@@ -435,15 +401,13 @@ export function Navbar() {
                 }`}
               >
                 <span>{t('nav.menu')}</span>
-                <span className={`text-xs transition-transform duration-200 ${openPanel === 'menu' ? 'rotate-180' : ''}`}>
-                  ▾
-                </span>
+                <span className={`text-xs transition-transform duration-200 ${openPanel === 'menu' ? 'rotate-180' : ''}`}>▾</span>
               </button>
 
               <button
                 type="button"
-                onMouseEnter={() => openMenu('language')}
-                onClick={() => togglePanel('language')}
+                onMouseEnter={() => hoverOpenPanel('language')}
+                onClick={() => clickTogglePanel('language')}
                 aria-expanded={openPanel === 'language'}
                 className={`hidden md:flex items-center gap-1.5 px-2.5 lg:px-3 py-2 rounded-lg text-sm font-semibold transition-all shrink-0 ${
                   openPanel === 'language'
@@ -453,16 +417,12 @@ export function Navbar() {
               >
                 <span className="lg:hidden">{currentLang.shortLabel}</span>
                 <span className="hidden lg:inline">{currentLang.label}</span>
-                <span className={`text-xs transition-transform duration-200 ${openPanel === 'language' ? 'rotate-180' : ''}`}>
-                  ▾
-                </span>
+                <span className={`text-xs transition-transform duration-200 ${openPanel === 'language' ? 'rotate-180' : ''}`}>▾</span>
               </button>
             </div>
 
-            <nav
-              aria-label="Primary navigation"
-              className="hidden md:flex items-center gap-1 lg:gap-2"
-            >
+            {/* CENTER — Events only */}
+            <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-1 lg:gap-2">
               <Link
                 href="/events"
                 onClick={closePanelImmediate}
@@ -474,46 +434,9 @@ export function Navbar() {
               >
                 {t('nav.events')}
               </Link>
-
-              {isAttendee && (
-                <>
-                  <Link
-                    href={portalHref}
-                    onClick={closePanelImmediate}
-                    className={`inline-flex items-center px-3 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap ${
-                      isActive(portalHref)
-                        ? 'text-gold bg-slate-100 dark:bg-slate-800'
-                        : 'text-slate-700 dark:text-slate-200 hover:text-gold hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    {t('nav.dashboard')}
-                  </Link>
-                  <Link
-                    href="/bookings"
-                    onClick={closePanelImmediate}
-                    className={`inline-flex items-center px-3 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap ${
-                      isActive('/bookings')
-                        ? 'text-gold bg-slate-100 dark:bg-slate-800'
-                        : 'text-slate-700 dark:text-slate-200 hover:text-gold hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    {t('nav.myBookings')}
-                  </Link>
-                  <Link
-                    href="/tickets"
-                    onClick={closePanelImmediate}
-                    className={`inline-flex items-center px-3 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap ${
-                      isActive('/tickets')
-                        ? 'text-gold bg-slate-100 dark:bg-slate-800'
-                        : 'text-slate-700 dark:text-slate-200 hover:text-gold hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    {t('nav.myTickets')}
-                  </Link>
-                </>
-              )}
             </nav>
 
+            {/* RIGHT */}
             <div className="flex items-center justify-end gap-1.5 md:gap-2 min-w-0 shrink-0">
               <ThemeToggle />
 
@@ -534,8 +457,8 @@ export function Navbar() {
               ) : (
                 <button
                   type="button"
-                  onMouseEnter={() => openMenu('account')}
-                  onClick={() => togglePanel('account')}
+                  onMouseEnter={() => hoverOpenPanel('account')}
+                  onClick={() => clickTogglePanel('account')}
                   aria-expanded={openPanel === 'account'}
                   className={`hidden md:flex items-center gap-2 px-2 lg:px-3 py-2 rounded-full border transition-all shrink-0 ${
                     openPanel === 'account'
@@ -549,38 +472,104 @@ export function Navbar() {
                   <span className="hidden xl:inline text-sm font-semibold">
                     {user?.fullName?.split(' ')[0] || t('nav.account')}
                   </span>
-                  <span className={`text-xs transition-transform duration-200 ${openPanel === 'account' ? 'rotate-180' : ''}`}>
-                    ▾
-                  </span>
+                  <span className={`text-xs transition-transform duration-200 ${openPanel === 'account' ? 'rotate-180' : ''}`}>▾</span>
                 </button>
               )}
 
               <button
                 type="button"
-                onClick={() => setMobileOpen((prev) => !prev)}
+                onClick={() => {
+                  setMobileOpen((prev) => {
+                    const next = !prev;
+                    if (!next) setMobileSection(null);
+                    return next;
+                  });
+                }}
                 aria-label={mobileOpen ? 'Close menu' : 'Open menu'}
                 className="md:hidden w-10 h-10 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:text-gold hover:bg-slate-100 dark:hover:bg-slate-800 transition-all shrink-0"
               >
-                <span className="text-xl font-bold leading-none">
-                  {mobileOpen ? '×' : '☰'}
-                </span>
+                <span className="text-xl font-bold leading-none">{mobileOpen ? '×' : '☰'}</span>
               </button>
             </div>
           </div>
         </div>
 
+        {/* DESKTOP MEGA PANEL */}
         {openPanel && (
-          <div
-            onMouseEnter={cancelClose}
-            className="hidden md:block absolute top-full left-0 right-0 bg-white dark:bg-slate-950 z-40 animate-fade-in-up"
-          >
+          <div onMouseEnter={cancelClose} className="hidden md:block absolute top-full left-0 right-0 bg-white dark:bg-slate-950 z-40 animate-fade-in-up">
             {renderMegaPanel()}
           </div>
         )}
 
+        {/* MOBILE PANEL */}
         {mobileOpen && (
           <div className="md:hidden absolute top-full left-0 right-0 bg-white dark:bg-slate-950 shadow-2xl max-h-[calc(100vh-64px)] overflow-y-auto z-40">
             <div className="container-fluid py-2">
+              <Link
+                href="/events"
+                onClick={closeMobile}
+                className={`flex items-center justify-between py-4 border-b border-slate-200 dark:border-slate-800 text-sm font-bold uppercase tracking-wider transition-colors ${
+                  isActive('/events') ? 'text-gold' : 'text-slate-800 dark:text-slate-100 hover:text-gold'
+                }`}
+              >
+                <span>{t('nav.events')}</span>
+              </Link>
+
+              {loggedIn && (
+                <>
+                  <MobileLink href={portalHref} label={t('nav.dashboard')} isActive={isActive(portalHref)} onClick={closeMobile} />
+                  <MobileLink href="/bookings" label={t('nav.myBookings')} isActive={isActive('/bookings')} onClick={closeMobile} />
+                  <MobileLink href="/tickets" label={t('nav.myTickets')} isActive={isActive('/tickets')} onClick={closeMobile} />
+                  <MobileLink href="/bookings?status=past" label={t('nav.pastEvents')} isActive={false} onClick={closeMobile} />
+                </>
+              )}
+
+              {loggedIn && (
+                <MobileAccordion
+                  label={t('nav.account')}
+                  open={mobileSection === 'account'}
+                  onToggle={() => toggleMobileSection('account')}
+                >
+                  <MobileLink href="/profile" label={t('nav.myProfile')} isActive={isActive('/profile')} onClick={closeMobile} />
+                  <MobileLink href="/settings" label={t('nav.settings')} isActive={isActive('/settings')} onClick={closeMobile} />
+                </MobileAccordion>
+              )}
+
+              <MobileAccordion
+                label={t('nav.company')}
+                open={mobileSection === 'company'}
+                onToggle={() => toggleMobileSection('company')}
+              >
+                <MobileLink href="/about" label={t('nav.aboutUs')} isActive={isActive('/about')} onClick={closeMobile} />
+                <MobileLink href="/contact" label={t('nav.contactUs')} isActive={isActive('/contact')} onClick={closeMobile} />
+                <MobileLink href="/blog" label={t('nav.blog')} isActive={isActive('/blog')} onClick={closeMobile} />
+                <MobileLink href="/careers" label={t('nav.careers')} isActive={isActive('/careers')} onClick={closeMobile} />
+              </MobileAccordion>
+
+              <MobileAccordion
+                label={t('nav.help')}
+                open={mobileSection === 'help'}
+                onToggle={() => toggleMobileSection('help')}
+              >
+                <MobileLink href="/help" label={t('nav.helpCenter')} isActive={isActive('/help')} onClick={closeMobile} />
+                <MobileLink href="/faq" label={t('nav.faqs')} isActive={isActive('/faq')} onClick={closeMobile} />
+                <MobileLink href="/privacy" label={t('nav.privacy')} isActive={isActive('/privacy')} onClick={closeMobile} />
+                <MobileLink href="/terms" label={t('nav.terms')} isActive={isActive('/terms')} onClick={closeMobile} />
+              </MobileAccordion>
+
+              {isLandingPage && !loggedIn && (
+                <MobileAccordion
+                  label={t('nav.forOrganizers')}
+                  open={mobileSection === 'organizers'}
+                  onToggle={() => toggleMobileSection('organizers')}
+                >
+                  <MobileLink href="/organizers" label={t('nav.whySherehe')} isActive={isActive('/organizers')} onClick={closeMobile} />
+                  <MobileLink href="/organizers#pricing" label={t('nav.pricing')} isActive={false} onClick={closeMobile} />
+                  <MobileLink href="/organizers#features" label={t('nav.features')} isActive={false} onClick={closeMobile} />
+                  <MobileLink href="/register" label={t('nav.getStarted')} isActive={isActive('/register')} onClick={closeMobile} />
+                </MobileAccordion>
+              )}
+
               <MobileAccordion
                 label={`${t('nav.language')} · ${currentLang.label}`}
                 open={mobileSection === 'language'}
@@ -606,87 +595,23 @@ export function Navbar() {
                 ))}
               </MobileAccordion>
 
-              <Link
-                href="/events"
-                onClick={() => setMobileOpen(false)}
-                className={`flex items-center justify-between py-4 border-b border-slate-200 dark:border-slate-800 text-sm font-bold uppercase tracking-wider transition-colors ${
-                  isActive('/events') ? 'text-gold' : 'text-slate-800 dark:text-slate-100 hover:text-gold'
-                }`}
-              >
-                <span>{t('nav.events')}</span>
-              </Link>
-
               {loggedIn && (
-                <MobileAccordion
-                  label={t('nav.myEvents')}
-                  open={mobileSection === 'myEvents'}
-                  onToggle={() => toggleMobileSection('myEvents')}
-                >
-                  <MobileLink href={portalHref} label={t('nav.dashboard')} isActive={isActive(portalHref)} onClick={() => setMobileOpen(false)} />
-                  <MobileLink href="/tickets" label={t('nav.myTickets')} isActive={isActive('/tickets')} onClick={() => setMobileOpen(false)} />
-                  <MobileLink href="/bookings" label={t('nav.myBookings')} isActive={isActive('/bookings')} onClick={() => setMobileOpen(false)} />
-                  <MobileLink href="/bookings?status=past" label={t('nav.pastEvents')} isActive={false} onClick={() => setMobileOpen(false)} />
-                </MobileAccordion>
-              )}
-
-              {loggedIn && (
-                <MobileAccordion
-                  label={t('nav.account')}
-                  open={mobileSection === 'account'}
-                  onToggle={() => toggleMobileSection('account')}
-                >
-                  <MobileLink href="/profile" label={t('nav.myProfile')} isActive={isActive('/profile')} onClick={() => setMobileOpen(false)} />
-                  <MobileLink href="/settings" label={t('nav.settings')} isActive={isActive('/settings')} onClick={() => setMobileOpen(false)} />
+                <div className="py-4">
                   <button
                     type="button"
                     onClick={handleLogout}
-                    className="w-full text-left px-3 py-3 rounded-lg text-sm font-semibold text-red-500 hover:text-red-600 hover:bg-red-500/5 transition-all"
+                    className="w-full text-center px-4 py-3 rounded-full border border-red-200 dark:border-red-900 text-sm font-semibold text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 transition-all"
                   >
                     {t('nav.logout')}
                   </button>
-                </MobileAccordion>
-              )}
-
-              <MobileAccordion
-                label={t('nav.company')}
-                open={mobileSection === 'company'}
-                onToggle={() => toggleMobileSection('company')}
-              >
-                <MobileLink href="/about" label={t('nav.aboutUs')} isActive={isActive('/about')} onClick={() => setMobileOpen(false)} />
-                <MobileLink href="/contact" label={t('nav.contactUs')} isActive={isActive('/contact')} onClick={() => setMobileOpen(false)} />
-                <MobileLink href="/blog" label={t('nav.blog')} isActive={isActive('/blog')} onClick={() => setMobileOpen(false)} />
-                <MobileLink href="/careers" label={t('nav.careers')} isActive={isActive('/careers')} onClick={() => setMobileOpen(false)} />
-              </MobileAccordion>
-
-              <MobileAccordion
-                label={t('nav.help')}
-                open={mobileSection === 'help'}
-                onToggle={() => toggleMobileSection('help')}
-              >
-                <MobileLink href="/help" label={t('nav.helpCenter')} isActive={isActive('/help')} onClick={() => setMobileOpen(false)} />
-                <MobileLink href="/faq" label={t('nav.faqs')} isActive={isActive('/faq')} onClick={() => setMobileOpen(false)} />
-                <MobileLink href="/privacy" label={t('nav.privacy')} isActive={isActive('/privacy')} onClick={() => setMobileOpen(false)} />
-                <MobileLink href="/terms" label={t('nav.terms')} isActive={isActive('/terms')} onClick={() => setMobileOpen(false)} />
-              </MobileAccordion>
-
-              {isLandingPage && !loggedIn && (
-                <MobileAccordion
-                  label={t('nav.forOrganizers')}
-                  open={mobileSection === 'organizers'}
-                  onToggle={() => toggleMobileSection('organizers')}
-                >
-                  <MobileLink href="/organizers" label={t('nav.whySherehe')} isActive={isActive('/organizers')} onClick={() => setMobileOpen(false)} />
-                  <MobileLink href="/organizers#pricing" label={t('nav.pricing')} isActive={false} onClick={() => setMobileOpen(false)} />
-                  <MobileLink href="/organizers#features" label={t('nav.features')} isActive={false} onClick={() => setMobileOpen(false)} />
-                  <MobileLink href="/register" label={t('nav.getStarted')} isActive={isActive('/register')} onClick={() => setMobileOpen(false)} />
-                </MobileAccordion>
+                </div>
               )}
 
               {!loggedIn && (
                 <div className="py-4">
                   <Link
                     href="/login"
-                    onClick={() => setMobileOpen(false)}
+                    onClick={closeMobile}
                     className="flex items-center justify-center w-full px-4 py-3 rounded-full bg-brand-gradient text-white text-sm font-semibold hover:-translate-y-0.5 hover:shadow-lg transition-all"
                   >
                     {t('nav.login')}
@@ -698,11 +623,15 @@ export function Navbar() {
         )}
       </div>
 
-      {openPanel && (
+      {/* BLURRED BACKDROP — all screens */}
+      {showBackdrop && (
         <div
           aria-hidden="true"
-          onClick={closePanelImmediate}
-          className="hidden md:block fixed inset-x-0 top-[70px] bottom-0 bg-slate-900/75 dark:bg-slate-950/85 backdrop-blur-[2px] -z-10 transition-opacity duration-200"
+          onClick={() => {
+            closePanelImmediate();
+            closeMobile();
+          }}
+          className="fixed inset-x-0 top-[64px] md:top-[70px] bottom-0 bg-slate-900/75 dark:bg-slate-950/85 backdrop-blur-[2px] -z-10 transition-opacity duration-200"
         />
       )}
     </header>
@@ -725,12 +654,11 @@ function MobileAccordion({
       <button
         type="button"
         onClick={onToggle}
+        aria-expanded={open}
         className="w-full flex items-center justify-between py-4 text-sm font-bold uppercase tracking-wider text-slate-800 dark:text-slate-100 hover:text-gold transition-colors"
       >
         <span>{label}</span>
-        <span className={`text-xs transition-transform duration-200 ${open ? 'rotate-180 text-gold' : 'text-slate-400'}`}>
-          ▾
-        </span>
+        <span className={`text-xs transition-transform duration-200 ${open ? 'rotate-180 text-gold' : 'text-slate-400'}`}>▾</span>
       </button>
       {open && <div className="pb-3 space-y-0.5">{children}</div>}
     </div>

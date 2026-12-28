@@ -101,6 +101,13 @@ type ParsedMpesaSms = {
   destinationKind: 'PAYBILL' | 'TILL' | 'PHONE' | null;
 };
 
+type PaymentEventSource =
+  | 'SMS'
+  | 'C2B_CALLBACK'
+  | 'STK_CALLBACK'
+  | 'MANUAL'
+  | 'SYSTEM';
+
 @Injectable()
 export class BookingsService {
   private lastGlobalSweepAt = 0;
@@ -255,11 +262,50 @@ export class BookingsService {
     return { ok: false, reason };
   }
 
+  private async logPaymentEvent(
+    tx: Prisma.TransactionClient | PrismaService,
+    input: {
+      bookingId?: string;
+      paymentId?: string;
+      claimId?: string;
+      ledgerId?: string;
+      eventType: string;
+      actorId?: string;
+      actorRole?: string;
+      source?: PaymentEventSource;
+      receiptCode?: string;
+      amountKes?: number;
+      reason?: string;
+      metadata?: Record<string, unknown>;
+    },
+  ): Promise<void> {
+    try {
+      await tx.paymentEvent.create({
+        data: {
+          bookingId: input.bookingId ?? null,
+          paymentId: input.paymentId ?? null,
+          claimId: input.claimId ?? null,
+          ledgerId: input.ledgerId ?? null,
+          eventType: input.eventType,
+          actorId: input.actorId ?? null,
+          actorRole: input.actorRole ?? null,
+          source: input.source ?? 'SYSTEM',
+          receiptCode: input.receiptCode ?? null,
+          amountKes: input.amountKes ?? null,
+          reason: input.reason ?? null,
+          metadata: (input.metadata ?? {}) as Prisma.InputJsonValue,
+        },
+      });
+    } catch {
+      // Event logging must never break the main flow.
+    }
+  }
+
   private async createPaymentClaim(
     tx: Prisma.TransactionClient | PrismaService,
     input: PaymentClaimInput,
   ) {
-    await tx.paymentClaim.create({
+    return tx.paymentClaim.create({
       data: {
         bookingId: input.bookingId,
         userId: input.userId,
@@ -269,6 +315,7 @@ export class BookingsService {
         status: input.status,
         mismatchReason: input.mismatchReason ?? null,
       },
+      select: { id: true },
     });
   }
 
@@ -306,12 +353,19 @@ export class BookingsService {
     });
   }
 
+  /**
+   * Fix 5 — lock the tier row before mutating reserved seats so
+   * concurrent sweeps / verifies / cancels serialize cleanly.
+   */
   private async releaseReservation(
     tx: Prisma.TransactionClient,
     ticketTierId: string,
     seats: number,
   ): Promise<void> {
     if (seats <= 0) return;
+    await tx.$executeRaw`
+      SELECT id FROM ticket_tiers WHERE id = ${ticketTierId}::uuid FOR UPDATE
+    `;
     await tx.$executeRaw`
       UPDATE ticket_tiers
       SET quantity_reserved = GREATEST(0, quantity_reserved - ${seats}),
@@ -321,6 +375,9 @@ export class BookingsService {
     `;
   }
 
+  /**
+   * Fix 5 — same lock before moving reserved → sold.
+   */
   private async confirmReservationToSold(
     tx: Prisma.TransactionClient,
     ticketTierId: string,
@@ -328,6 +385,9 @@ export class BookingsService {
     wasReserved: boolean,
   ): Promise<void> {
     if (seats <= 0) return;
+    await tx.$executeRaw`
+      SELECT id FROM ticket_tiers WHERE id = ${ticketTierId}::uuid FOR UPDATE
+    `;
     if (wasReserved) {
       await tx.$executeRaw`
         UPDATE ticket_tiers
@@ -626,6 +686,21 @@ export class BookingsService {
         },
       });
 
+      await this.logPaymentEvent(tx, {
+        bookingId: created.id,
+        eventType: 'BOOKING_CREATED',
+        actorId: attendeeId,
+        source: 'SYSTEM',
+        amountKes: totalAmountKes,
+        metadata: {
+          bookingReference: created.bookingReference,
+          ticketTierId: lockedTier.id,
+          quantity: dto.quantity,
+          occupantsCount: seatsRequested,
+          isFree,
+        },
+      });
+
       if (isFree) {
         await this.confirmReservationToSold(tx, lockedTier.id, seatsRequested, true);
         const eTickets = await this.issueTicketsForBooking(tx, created, []);
@@ -756,6 +831,10 @@ export class BookingsService {
     return booking;
   }
 
+  /**
+   * Fix 5 — use updateMany with a status filter so two concurrent cancels
+   * cannot both release the reservation. Second caller gets a 409.
+   */
   async cancelBooking(bookingId: string, userId: string, dto?: CancelBookingDto) {
     await this.expireSingleBookingIfDue(bookingId);
 
@@ -767,21 +846,44 @@ export class BookingsService {
       if (!booking) throw new NotFoundException('Booking not found');
       if (booking.attendeeId !== userId) throw new ForbiddenException('You can only cancel your own bookings');
 
-      if (
-        booking.status !== BookingStatus.PENDING &&
-        booking.status !== BookingStatus.PENDING_VERIFICATION &&
-        booking.status !== BookingStatus.PAYMENT_RECEIVED
-      ) {
+      const cancellableStatuses: BookingStatus[] = [
+        BookingStatus.PENDING,
+        BookingStatus.PENDING_VERIFICATION,
+        BookingStatus.PAYMENT_RECEIVED,
+      ];
+      if (!cancellableStatuses.includes(booking.status)) {
         throw new BadRequestException(`Cannot cancel a booking with status ${booking.status}`);
       }
 
-      const cancelled = await tx.booking.update({
-        where: { id: booking.id },
+      const transitioned = await tx.booking.updateMany({
+        where: { id: booking.id, status: { in: cancellableStatuses } },
         data: {
           status: BookingStatus.CANCELLED,
           cancelledAt: new Date(),
           cancellationReason: dto?.reason || 'Cancelled by attendee',
         },
+      });
+      if (transitioned.count === 0) {
+        throw new ConflictException('Booking status changed concurrently. Please retry.');
+      }
+
+      if (
+        booking.status === BookingStatus.PENDING ||
+        booking.status === BookingStatus.PENDING_VERIFICATION
+      ) {
+        await this.releaseReservation(tx, booking.ticketTierId, this.getSeatsForBooking(booking));
+      }
+
+      await this.logPaymentEvent(tx, {
+        bookingId: booking.id,
+        eventType: 'BOOKING_CANCELLED',
+        actorId: userId,
+        source: 'SYSTEM',
+        reason: dto?.reason || 'Cancelled by attendee',
+      });
+
+      return tx.booking.findUnique({
+        where: { id: booking.id },
         select: {
           id: true,
           bookingReference: true,
@@ -791,12 +893,9 @@ export class BookingsService {
           ticketTier: { select: { id: true, name: true } },
         },
       });
-
-      if (booking.status === BookingStatus.PENDING || booking.status === BookingStatus.PENDING_VERIFICATION) {
-        await this.releaseReservation(tx, booking.ticketTierId, this.getSeatsForBooking(booking));
-      }
-      return cancelled;
     });
+
+    if (!updated) throw new NotFoundException('Booking not found after cancellation');
 
     await this.notifySafely({
       userId,
@@ -808,9 +907,25 @@ export class BookingsService {
     return updated;
   }
 
+  /**
+   * Fix 1 — catch P2002 and translate to ConflictException
+   * Fix 2 — expireSingleBookingIfDue at the top, matching getBookingById / cancelBooking
+   * Fix 3 — idempotency check before writing claims
+   * Fix 8 — payment events logged at each transition
+   */
   async verifyPaymentBySms(bookingId: string, userId: string, smsText: string) {
+    // Fix 2 — honor the 5-minute hold uniformly.
+    await this.expireSingleBookingIfDue(bookingId);
+
     const parsed = this.parseMpesaSms(smsText);
     if (!parsed.receiptCode) {
+      await this.logPaymentEvent(this.prisma, {
+        bookingId,
+        eventType: 'SMS_PARSE_FAILED',
+        actorId: userId,
+        source: 'SMS',
+        reason: 'No receipt code extracted',
+      });
       throw new BadRequestException('Could not extract an M-Pesa receipt code from SMS.');
     }
 
@@ -843,6 +958,22 @@ export class BookingsService {
     });
     if (!booking) throw new NotFoundException('Booking not found');
     if (booking.attendeeId !== userId) throw new ForbiddenException('You can only verify payment for your own bookings');
+
+    // Fix 8 — log the parse attempt regardless of what happens next.
+    await this.logPaymentEvent(this.prisma, {
+      bookingId: booking.id,
+      eventType: 'SMS_PARSED',
+      actorId: userId,
+      source: 'SMS',
+      receiptCode,
+      amountKes: parsed.amountKes !== null ? Math.round(parsed.amountKes) : undefined,
+      metadata: {
+        destinationKind: parsed.destinationKind,
+        shortcode: parsed.shortcode,
+        accountRef: parsed.accountRef,
+      },
+    });
+
     if (booking.status === BookingStatus.CONFIRMED) {
       return {
         status: 'CONFIRMED' as const,
@@ -859,7 +990,7 @@ export class BookingsService {
     const methods = booking.event.organizer?.paymentMethods ?? [];
     const dest = this.matchesAnyPaymentMethod(parsed, methods, booking.bookingReference);
     if (!dest.ok) {
-      await this.createPaymentClaim(this.prisma, {
+      const claim = await this.createPaymentClaim(this.prisma, {
         bookingId: booking.id,
         userId,
         receiptCode,
@@ -867,18 +998,38 @@ export class BookingsService {
         status: PaymentClaimStatus.REJECTED,
         mismatchReason: dest.reason,
       });
+      await this.logPaymentEvent(this.prisma, {
+        bookingId: booking.id,
+        claimId: claim.id,
+        eventType: 'DESTINATION_MISMATCH',
+        actorId: userId,
+        source: 'SMS',
+        receiptCode,
+        reason: dest.reason,
+      });
       throw new BadRequestException('This M-Pesa message does not match the organizer payment destination for this booking.');
     }
 
     const parsedAmount = parsed.amountKes !== null ? Math.round(parsed.amountKes) : null;
     if (parsedAmount !== null && parsedAmount < booking.totalAmountKes) {
-      await this.createPaymentClaim(this.prisma, {
+      const reason = `AMOUNT_MISMATCH: expected ${booking.totalAmountKes}, got ${parsedAmount}`;
+      const claim = await this.createPaymentClaim(this.prisma, {
         bookingId: booking.id,
         userId,
         receiptCode,
         smsSha256,
         status: PaymentClaimStatus.REJECTED,
-        mismatchReason: `AMOUNT_MISMATCH: expected ${booking.totalAmountKes}, got ${parsedAmount}`,
+        mismatchReason: reason,
+      });
+      await this.logPaymentEvent(this.prisma, {
+        bookingId: booking.id,
+        claimId: claim.id,
+        eventType: 'AMOUNT_MISMATCH',
+        actorId: userId,
+        source: 'SMS',
+        receiptCode,
+        amountKes: parsedAmount,
+        reason,
       });
       throw new BadRequestException(
         `SMS amount (KES ${parsed.amountKes}) is less than booking total (KES ${booking.totalAmountKes})`,
@@ -888,112 +1039,241 @@ export class BookingsService {
     const now = new Date();
     const amountKes = parsedAmount ?? booking.totalAmountKes;
 
-    const txStatus = await this.prisma.$transaction(async (tx) => {
-      const conflict = await tx.paymentClaim.findFirst({
-        where: {
-          receiptCode,
-          bookingId: { not: booking.id },
-          status: { in: [PaymentClaimStatus.VERIFIED, PaymentClaimStatus.PENDING_REVIEW] },
-        },
-        select: { id: true },
-      });
-      if (conflict) {
-        throw new ConflictException('This M-Pesa receipt code has already been claimed by another booking.');
-      }
+    let txStatus: 'CONFIRMED' | 'PENDING_VERIFICATION';
 
-      const ledgerTx = await tx.mpesaLedgerTransaction.findUnique({ where: { receiptCode } });
-
-      if (ledgerTx) {
-        if (ledgerTx.claimedBookingId && ledgerTx.claimedBookingId !== booking.id) {
-          throw new ConflictException('This M-Pesa receipt code has already been allocated to another booking.');
-        }
-
-        const expectedCodes = methods
-          .map((m) => (m.shortcode || m.phoneNumber || '').replace(/\D/g, ''))
-          .filter(Boolean);
-        const ledgerCode = ledgerTx.shortcode.replace(/\D/g, '');
-        if (expectedCodes.length && ledgerCode && !expectedCodes.includes(ledgerCode)) {
-          await this.createPaymentClaim(tx, {
+    try {
+      txStatus = await this.prisma.$transaction(async (tx) => {
+        // Fix 3 — same-booking idempotency: if this booking already has an
+        // active claim for this receipt, do not write another one.
+        const existingOwnClaim = await tx.paymentClaim.findFirst({
+          where: {
             bookingId: booking.id,
-            userId,
-            ledgerTxId: ledgerTx.id,
             receiptCode,
-            smsSha256,
-            status: PaymentClaimStatus.REJECTED,
-            mismatchReason: `LEDGER_SHORTCODE_MISMATCH: expected ${expectedCodes.join('/')}, got ${ledgerCode}`,
-          });
-          throw new BadRequestException('Ledger M-Pesa payment was sent to a different recipient than this event organizer.');
-        }
-
-        if (ledgerTx.amountKes < booking.totalAmountKes) {
-          await this.createPaymentClaim(tx, {
-            bookingId: booking.id,
-            userId,
-            ledgerTxId: ledgerTx.id,
-            receiptCode,
-            smsSha256,
-            status: PaymentClaimStatus.REJECTED,
-            mismatchReason: `LEDGER_AMOUNT_MISMATCH: expected ${booking.totalAmountKes}, got ${ledgerTx.amountKes}`,
-          });
-          throw new BadRequestException(
-            `Ledger payment (KES ${ledgerTx.amountKes}) is less than booking total (KES ${booking.totalAmountKes}).`,
-          );
-        }
-
-        await tx.mpesaLedgerTransaction.update({
-          where: { id: ledgerTx.id },
-          data: { claimedBookingId: booking.id, status: MpesaLedgerStatus.ALLOCATED },
+            status: {
+              in: [PaymentClaimStatus.VERIFIED, PaymentClaimStatus.PENDING_REVIEW],
+            },
+          },
+          select: { id: true, status: true, ledgerTxId: true },
+          orderBy: { createdAt: 'desc' },
         });
+        if (existingOwnClaim) {
+          const current = await tx.booking.findUnique({
+            where: { id: booking.id },
+            select: { status: true },
+          });
+          await this.logPaymentEvent(tx, {
+            bookingId: booking.id,
+            claimId: existingOwnClaim.id,
+            eventType: 'SMS_REPLAY_SAME_BOOKING',
+            actorId: userId,
+            source: 'SMS',
+            receiptCode,
+          });
+          if (current?.status === BookingStatus.CONFIRMED) return 'CONFIRMED' as const;
+          return 'PENDING_VERIFICATION' as const;
+        }
+
+        // Cross-booking conflict check (unchanged behaviour)
+        const conflict = await tx.paymentClaim.findFirst({
+          where: {
+            receiptCode,
+            bookingId: { not: booking.id },
+            status: { in: [PaymentClaimStatus.VERIFIED, PaymentClaimStatus.PENDING_REVIEW] },
+          },
+          select: { id: true },
+        });
+        if (conflict) {
+          await this.logPaymentEvent(tx, {
+            bookingId: booking.id,
+            eventType: 'RECEIPT_ALREADY_CLAIMED',
+            actorId: userId,
+            source: 'SMS',
+            receiptCode,
+            reason: 'Claimed by another booking',
+          });
+          throw new ConflictException('This M-Pesa receipt code has already been claimed by another booking.');
+        }
+
+        const ledgerTx = await tx.mpesaLedgerTransaction.findUnique({ where: { receiptCode } });
+
+        if (ledgerTx) {
+          if (ledgerTx.claimedBookingId && ledgerTx.claimedBookingId !== booking.id) {
+            await this.logPaymentEvent(tx, {
+              bookingId: booking.id,
+              ledgerId: ledgerTx.id,
+              eventType: 'LEDGER_ALREADY_ALLOCATED',
+              actorId: userId,
+              source: 'SMS',
+              receiptCode,
+            });
+            throw new ConflictException('This M-Pesa receipt code has already been allocated to another booking.');
+          }
+
+          const expectedCodes = methods
+            .map((m) => (m.shortcode || m.phoneNumber || '').replace(/\D/g, ''))
+            .filter(Boolean);
+          const ledgerCode = ledgerTx.shortcode.replace(/\D/g, '');
+          if (expectedCodes.length && ledgerCode && !expectedCodes.includes(ledgerCode)) {
+            const reason = `LEDGER_SHORTCODE_MISMATCH: expected ${expectedCodes.join('/')}, got ${ledgerCode}`;
+            const claim = await this.createPaymentClaim(tx, {
+              bookingId: booking.id,
+              userId,
+              ledgerTxId: ledgerTx.id,
+              receiptCode,
+              smsSha256,
+              status: PaymentClaimStatus.REJECTED,
+              mismatchReason: reason,
+            });
+            await this.logPaymentEvent(tx, {
+              bookingId: booking.id,
+              claimId: claim.id,
+              ledgerId: ledgerTx.id,
+              eventType: 'LEDGER_SHORTCODE_MISMATCH',
+              actorId: userId,
+              source: 'SMS',
+              receiptCode,
+              reason,
+            });
+            throw new BadRequestException('Ledger M-Pesa payment was sent to a different recipient than this event organizer.');
+          }
+
+          if (ledgerTx.amountKes < booking.totalAmountKes) {
+            const reason = `LEDGER_AMOUNT_MISMATCH: expected ${booking.totalAmountKes}, got ${ledgerTx.amountKes}`;
+            const claim = await this.createPaymentClaim(tx, {
+              bookingId: booking.id,
+              userId,
+              ledgerTxId: ledgerTx.id,
+              receiptCode,
+              smsSha256,
+              status: PaymentClaimStatus.REJECTED,
+              mismatchReason: reason,
+            });
+            await this.logPaymentEvent(tx, {
+              bookingId: booking.id,
+              claimId: claim.id,
+              ledgerId: ledgerTx.id,
+              eventType: 'LEDGER_AMOUNT_MISMATCH',
+              actorId: userId,
+              source: 'SMS',
+              receiptCode,
+              amountKes: ledgerTx.amountKes,
+              reason,
+            });
+            throw new BadRequestException(
+              `Ledger payment (KES ${ledgerTx.amountKes}) is less than booking total (KES ${booking.totalAmountKes}).`,
+            );
+          }
+
+          await tx.mpesaLedgerTransaction.update({
+            where: { id: ledgerTx.id },
+            data: { claimedBookingId: booking.id, status: MpesaLedgerStatus.ALLOCATED },
+          });
+          await tx.booking.update({
+            where: { id: booking.id },
+            data: { claimedReceiptCode: receiptCode, verificationNote: 'Matched M-Pesa ledger transaction.' },
+          });
+          const verifiedClaim = await this.createPaymentClaim(tx, {
+            bookingId: booking.id,
+            userId,
+            ledgerTxId: ledgerTx.id,
+            receiptCode,
+            smsSha256,
+            status: PaymentClaimStatus.VERIFIED,
+          });
+          await this.upsertTicketPayment(tx, {
+            bookingId: booking.id,
+            receiptCode,
+            amountKes: ledgerTx.amountKes,
+            status: PaymentStatus.SUCCESS,
+            phone: ledgerTx.payerPhoneMasked ?? parsed.phones[0] ?? null,
+            billReference: ledgerTx.accountRef ?? booking.bookingReference,
+            processedAt: now,
+          });
+
+          await this.logPaymentEvent(tx, {
+            bookingId: booking.id,
+            claimId: verifiedClaim.id,
+            ledgerId: ledgerTx.id,
+            eventType: 'LEDGER_MATCHED',
+            actorId: userId,
+            source: 'SMS',
+            receiptCode,
+            amountKes: ledgerTx.amountKes,
+          });
+
+          await this.confirmBookingPayment(booking.id, tx);
+
+          await this.logPaymentEvent(tx, {
+            bookingId: booking.id,
+            claimId: verifiedClaim.id,
+            eventType: 'BOOKING_CONFIRMED',
+            actorId: userId,
+            source: 'SMS',
+            receiptCode,
+          });
+
+          return 'CONFIRMED' as const;
+        }
+
         await tx.booking.update({
           where: { id: booking.id },
-          data: { claimedReceiptCode: receiptCode, verificationNote: 'Matched M-Pesa ledger transaction.' },
+          data: {
+            status: BookingStatus.PENDING_VERIFICATION,
+            claimedReceiptCode: receiptCode,
+            verificationNote: 'Receipt submitted; awaiting M-Pesa ledger callback or organizer reconciliation.',
+          },
         });
-        await this.createPaymentClaim(tx, {
+        const pendingClaim = await this.createPaymentClaim(tx, {
           bookingId: booking.id,
           userId,
-          ledgerTxId: ledgerTx.id,
           receiptCode,
           smsSha256,
-          status: PaymentClaimStatus.VERIFIED,
+          status: PaymentClaimStatus.PENDING_REVIEW,
         });
         await this.upsertTicketPayment(tx, {
           bookingId: booking.id,
           receiptCode,
-          amountKes: ledgerTx.amountKes,
-          status: PaymentStatus.SUCCESS,
-          phone: ledgerTx.payerPhoneMasked ?? parsed.phones[0] ?? null,
-          billReference: ledgerTx.accountRef ?? booking.bookingReference,
-          processedAt: now,
+          amountKes,
+          status: PaymentStatus.PENDING_REVIEW,
+          phone: parsed.phones[0] ?? null,
+          billReference: booking.bookingReference,
         });
-        await this.confirmBookingPayment(booking.id, tx);
-        return 'CONFIRMED' as const;
-      }
 
-      await tx.booking.update({
-        where: { id: booking.id },
-        data: {
-          status: BookingStatus.PENDING_VERIFICATION,
-          claimedReceiptCode: receiptCode,
-          verificationNote: 'Receipt submitted; awaiting M-Pesa ledger callback or organizer reconciliation.',
-        },
+        await this.logPaymentEvent(tx, {
+          bookingId: booking.id,
+          claimId: pendingClaim.id,
+          eventType: 'CLAIM_PENDING_REVIEW',
+          actorId: userId,
+          source: 'SMS',
+          receiptCode,
+          amountKes,
+        });
+
+        return 'PENDING_VERIFICATION' as const;
       });
-      await this.createPaymentClaim(tx, {
-        bookingId: booking.id,
-        userId,
-        receiptCode,
-        smsSha256,
-        status: PaymentClaimStatus.PENDING_REVIEW,
-      });
-      await this.upsertTicketPayment(tx, {
-        bookingId: booking.id,
-        receiptCode,
-        amountKes,
-        status: PaymentStatus.PENDING_REVIEW,
-        phone: parsed.phones[0] ?? null,
-        billReference: booking.bookingReference,
-      });
-      return 'PENDING_VERIFICATION' as const;
-    });
+    } catch (err) {
+      // Fix 1 — a P2002 from any of the three unique constraints
+      // (bookings_claimed_receipt_code_key, payments_mpesa_receipt_key,
+      // payment_claims_receipt_code_active_key / sms_sha256_active_key)
+      // means another request won the race. Report it as a 409.
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2002'
+      ) {
+        await this.logPaymentEvent(this.prisma, {
+          bookingId: booking.id,
+          eventType: 'RECEIPT_CLAIM_RACE_LOST',
+          actorId: userId,
+          source: 'SMS',
+          receiptCode,
+          reason: 'Unique constraint violation on concurrent claim',
+        });
+        throw new ConflictException(
+          'This M-Pesa receipt code has already been claimed by another booking.',
+        );
+      }
+      throw err;
+    }
 
     const latest = await this.getBookingById(booking.id, userId);
     if (txStatus === 'PENDING_VERIFICATION') {
@@ -1042,15 +1322,27 @@ export class BookingsService {
               OR: [
                 { bookingReference: { contains: search, mode: 'insensitive' } },
                 { claimedReceiptCode: { contains: search, mode: 'insensitive' } },
-                { attendee: { is: { OR: [
-                  { fullName: { contains: search, mode: 'insensitive' } },
-                  { email: { contains: search, mode: 'insensitive' } },
-                  { phone: { contains: search, mode: 'insensitive' } },
-                ] } } },
-                { eTickets: { some: { OR: [
-                  { ticketCode: { contains: search, mode: 'insensitive' } },
-                  { guestName: { contains: search, mode: 'insensitive' } },
-                ] } } },
+                {
+                  attendee: {
+                    is: {
+                      OR: [
+                        { fullName: { contains: search, mode: 'insensitive' } },
+                        { email: { contains: search, mode: 'insensitive' } },
+                        { phone: { contains: search, mode: 'insensitive' } },
+                      ],
+                    },
+                  },
+                },
+                {
+                  eTickets: {
+                    some: {
+                      OR: [
+                        { ticketCode: { contains: search, mode: 'insensitive' } },
+                        { guestName: { contains: search, mode: 'insensitive' } },
+                      ],
+                    },
+                  },
+                },
               ],
             }
           : {}),
@@ -1182,6 +1474,15 @@ export class BookingsService {
       },
     });
 
+    await this.logPaymentEvent(this.prisma, {
+      bookingId: ticket.booking.id,
+      eventType: 'TICKET_CHECKED_IN',
+      actorId: userId,
+      actorRole: userRole,
+      source: 'SYSTEM',
+      metadata: { ticketId: ticket.id, ticketCode: ticket.ticketCode },
+    });
+
     return { alreadyCheckedIn: false, ticket: updatedTicket };
   }
 
@@ -1252,5 +1553,35 @@ export class BookingsService {
     });
 
     return result;
+  }
+
+  /**
+   * Fix 8 — expose the payment event log so the booking page can show
+   * a single chronological story instead of hunting through three fields.
+   */
+  async getBookingPaymentEvents(bookingId: string, userId: string, userRole?: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        attendeeId: true,
+        event: { select: { organizer: { select: { userId: true } } } },
+      },
+    });
+    if (!booking) throw new NotFoundException('Booking not found');
+
+    const canAccess =
+      booking.attendeeId === userId ||
+      booking.event.organizer?.userId === userId ||
+      userRole === 'ADMIN';
+    if (!canAccess) throw new ForbiddenException('You do not have access to this booking');
+
+    return this.prisma.paymentEvent.findMany({
+      where: { bookingId },
+      orderBy: { createdAt: 'asc' },
+      include: {
+        claim: { select: { id: true, status: true, mismatchReason: true } },
+        ledger: { select: { id: true, receiptCode: true, status: true } },
+      },
+    });
   }
 }

@@ -175,6 +175,32 @@ export interface CheckInTicketResponse {
   };
 }
 
+/**
+ * Payment event log entry — Fix 8.
+ * Returned by GET /bookings/:id/events.
+ * One row per state transition: BOOKING_CREATED, SMS_PARSED,
+ * DESTINATION_MISMATCH, CLAIM_PENDING_REVIEW, LEDGER_MATCHED,
+ * BOOKING_CONFIRMED, BOOKING_CANCELLED, BOOKING_EXPIRED, etc.
+ */
+export interface PaymentEventRecord {
+  id: string;
+  bookingId?: string | null;
+  paymentId?: string | null;
+  claimId?: string | null;
+  ledgerId?: string | null;
+  eventType: string;
+  actorId?: string | null;
+  actorRole?: string | null;
+  source: string;
+  receiptCode?: string | null;
+  amountKes?: number | null;
+  reason?: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  claim?: { id: string; status: string; mismatchReason?: string | null } | null;
+  ledger?: { id: string; receiptCode: string; status: string } | null;
+}
+
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, '') ||
   'http://localhost:3001';
@@ -201,7 +227,11 @@ async function request<T>(
     credentials: 'include',
   });
 
-  if (response.status === 401 && retryOn401) {
+  // Never retry auth endpoints through the refresh path — that's what
+  // multiplies login/refresh calls and trips the /auth/login throttle.
+  const isAuthEndpoint = path.startsWith('/auth/');
+
+  if (response.status === 401 && retryOn401 && !isAuthEndpoint) {
     const newToken = await refreshAccessToken();
     if (newToken) {
       const retryHeaders = new Headers(init.headers);
@@ -319,6 +349,16 @@ export const bookingsApi = {
         method: 'POST',
         body: JSON.stringify({ smsText }),
       },
+    );
+  },
+
+  /**
+   * Fix 8 — chronological payment event log for a booking.
+   * Returns an array of PaymentEventRecord rows in ascending createdAt order.
+   */
+  getPaymentEvents(bookingId: string): Promise<PaymentEventRecord[]> {
+    return request<PaymentEventRecord[]>(
+      `/bookings/${encodeURIComponent(bookingId)}/events`,
     );
   },
 };

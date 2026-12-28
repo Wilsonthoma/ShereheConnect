@@ -163,6 +163,23 @@ export class SubscriptionsPaymentService {
       select: { id: true },
     });
 
+    // ── Fix 8 — log STK push initiation ──
+    await this.prisma.paymentEvent
+      .create({
+        data: {
+          paymentId: payment.id,
+          eventType: 'STK_INITIATED',
+          source: 'STK_CALLBACK',
+          amountKes: targetPlan.priceKes,
+          metadata: {
+            planCode: targetPlan.code,
+            planId: targetPlan.id,
+            checkoutRequestId: stkResponse.CheckoutRequestID,
+          },
+        },
+      })
+      .catch(() => undefined);
+
     return {
       paymentId: payment.id,
       checkoutRequestId: stkResponse.CheckoutRequestID,
@@ -198,12 +215,26 @@ export class SubscriptionsPaymentService {
     }
     if (
       payment.status === PaymentStatus.SUCCESS ||
-      payment.status === PaymentStatus.FAILED
+      payment.status === PaymentStatus.FAILED ||
+      payment.status === PaymentStatus.MISMATCHED
     ) {
       return { ResultCode: 0, ResultDesc: 'Already processed' };
     }
 
     const callbackJson = payload as Prisma.InputJsonValue;
+
+    // ── Fix 8 — log STK callback receipt ──
+    await this.prisma.paymentEvent
+      .create({
+        data: {
+          paymentId: payment.id,
+          eventType: 'STK_CALLBACK_RECEIVED',
+          source: 'STK_CALLBACK',
+          reason: resultCode === 0 ? 'success' : resultDesc,
+          metadata: { resultCode, checkoutRequestId },
+        },
+      })
+      .catch(() => undefined);
 
     if (resultCode !== 0) {
       await this.prisma.payment.updateMany({
@@ -215,6 +246,18 @@ export class SubscriptionsPaymentService {
           processedAt: now,
         },
       });
+      // ── Fix 8 — log STK failure ──
+      await this.prisma.paymentEvent
+        .create({
+          data: {
+            paymentId: payment.id,
+            eventType: 'STK_FAILED',
+            source: 'STK_CALLBACK',
+            reason: resultDesc,
+            metadata: { resultCode },
+          },
+        })
+        .catch(() => undefined);
       return { ResultCode: 0, ResultDesc: 'Failure recorded' };
     }
 
@@ -260,6 +303,19 @@ export class SubscriptionsPaymentService {
           processedAt: now,
         },
       });
+      // ── Fix 8 — log amount mismatch ──
+      await this.prisma.paymentEvent
+        .create({
+          data: {
+            paymentId: payment.id,
+            eventType: 'STK_AMOUNT_MISMATCH',
+            source: 'STK_CALLBACK',
+            receiptCode: mpesaReceipt,
+            amountKes: Math.round(paidAmount),
+            reason: `Expected KES ${payment.amountKes}, received KES ${paidAmount}`,
+          },
+        })
+        .catch(() => undefined);
       return { ResultCode: 0, ResultDesc: 'Amount mismatch logged' };
     }
 
@@ -327,6 +383,23 @@ export class SubscriptionsPaymentService {
           where: { id: payment.id },
           data: { subscriptionId: newSubscription.id },
         });
+
+        // ── Fix 8 — log subscription activation ──
+        await tx.paymentEvent
+          .create({
+            data: {
+              paymentId: payment.id,
+              eventType: 'SUBSCRIPTION_ACTIVATED',
+              source: 'STK_CALLBACK',
+              receiptCode: mpesaReceipt,
+              amountKes: Math.round(paidAmount),
+              metadata: {
+                planCode: plan.code,
+                subscriptionId: newSubscription.id,
+              },
+            },
+          })
+          .catch(() => undefined);
 
         await tx.auditLog.create({
           data: {
@@ -398,6 +471,7 @@ export class SubscriptionsPaymentService {
       mpesaReceipt: payment.mpesaReceipt,
       failureReason: payment.failureReason,
       processedAt: payment.processedAt,
+      updatedAt: payment.updatedAt,
       subscription: payment.subscription ?? null,
     };
   }

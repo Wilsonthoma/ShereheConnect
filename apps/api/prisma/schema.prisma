@@ -432,6 +432,7 @@ model Booking {
   eTickets         ETicket[]
   paymentClaims    PaymentClaim[]
   claimedLedgerRow MpesaLedgerTransaction? @relation("ClaimedLedgerBooking")
+  paymentEvents    PaymentEvent[]
 
   @@index([attendeeId, createdAt])
   @@index([attendeeId, eventId, status])
@@ -462,8 +463,9 @@ model Payment {
   createdAt          DateTime         @default(now()) @map("created_at") @db.Timestamptz
   updatedAt          DateTime         @updatedAt @map("updated_at") @db.Timestamptz
 
-  booking      Booking?      @relation(fields: [bookingId], references: [id])
-  subscription Subscription? @relation(fields: [subscriptionId], references: [id])
+  booking       Booking?       @relation(fields: [bookingId], references: [id])
+  subscription  Subscription?  @relation(fields: [subscriptionId], references: [id])
+  paymentEvents PaymentEvent[]
 
   @@index([bookingId])
   @@index([subscriptionId])
@@ -490,6 +492,7 @@ model MpesaLedgerTransaction {
 
   claimedBooking Booking?       @relation("ClaimedLedgerBooking", fields: [claimedBookingId], references: [id])
   claims         PaymentClaim[]
+  paymentEvents  PaymentEvent[]
 
   @@index([shortcode, accountRef])
   @@index([status, transactionAt])
@@ -508,9 +511,10 @@ model PaymentClaim {
   createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz
   updatedAt      DateTime           @updatedAt @map("updated_at") @db.Timestamptz
 
-  booking  Booking                 @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  user     User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
-  ledgerTx MpesaLedgerTransaction? @relation(fields: [ledgerTxId], references: [id])
+  booking       Booking                 @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  user          User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ledgerTx      MpesaLedgerTransaction? @relation(fields: [ledgerTxId], references: [id])
+  paymentEvents PaymentEvent[]
 
   @@index([receiptCode])
   @@index([bookingId, receiptCode, smsSha256])
@@ -612,4 +616,40 @@ model LoginSession {
   @@index([userId, isActive])
   @@index([createdAt])
   @@map("login_sessions")
+}
+
+// ---------- PAYMENT EVENTS (Fix 8 — unified audit trail) ----------
+
+model PaymentEvent {
+  id        String   @id @default(uuid()) @db.Uuid
+  bookingId String?  @map("booking_id") @db.Uuid
+  paymentId String?  @map("payment_id") @db.Uuid
+  claimId   String?  @map("claim_id") @db.Uuid
+  ledgerId  String?  @map("ledger_id") @db.Uuid
+
+  eventType String   @map("event_type") @db.VarChar(60)
+  actorId   String?  @map("actor_id") @db.Uuid
+  actorRole String?  @map("actor_role") @db.VarChar(30)
+  source    String   @db.VarChar(30) @default("SYSTEM")
+
+  receiptCode String?  @map("receipt_code") @db.VarChar(50)
+  amountKes   Int?     @map("amount_kes")
+  reason      String?  @db.Text
+  metadata    Json     @default("{}")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  booking Booking?                @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  payment Payment?                @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+  claim   PaymentClaim?           @relation(fields: [claimId], references: [id], onDelete: SetNull)
+  ledger  MpesaLedgerTransaction? @relation(fields: [ledgerId], references: [id], onDelete: SetNull)
+
+  @@index([bookingId, createdAt])
+  @@index([paymentId, createdAt])
+  @@index([claimId])
+  @@index([ledgerId])
+  @@index([receiptCode, createdAt])
+  @@index([eventType, createdAt])
+  @@index([createdAt])
+  @@map("payment_events")
 }

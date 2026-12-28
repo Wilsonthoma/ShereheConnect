@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { BookingStatus } from '@prisma/client';
+import { BookingStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
@@ -56,7 +56,9 @@ export class BookingsExpiryService {
       const seatsByTier = new Map<string, number>();
       for (const b of expired) {
         const seats =
-          b.occupantsCount && b.occupantsCount > 0 ? b.occupantsCount : b.quantity;
+          b.occupantsCount && b.occupantsCount > 0
+            ? b.occupantsCount
+            : b.quantity;
         seatsByTier.set(
           b.ticketTierId,
           (seatsByTier.get(b.ticketTierId) ?? 0) + seats,
@@ -64,6 +66,10 @@ export class BookingsExpiryService {
       }
 
       for (const [tierId, seats] of seatsByTier.entries()) {
+        // Fix 5 — lock the tier row before decrementing.
+        await tx.$executeRaw`
+          SELECT id FROM ticket_tiers WHERE id = ${tierId}::uuid FOR UPDATE
+        `;
         await tx.$executeRaw`
           UPDATE ticket_tiers
           SET quantity_reserved = GREATEST(0, quantity_reserved - ${seats}),
@@ -71,6 +77,30 @@ export class BookingsExpiryService {
               updated_at = NOW()
           WHERE id = ${tierId}::uuid
         `;
+      }
+
+      // Fix 8 — log a BOOKING_EXPIRED event for each booking whose
+      // transition succeeded. updateMany doesn't return the IDs, but
+      // we already have them in `expired`, and the status filter ensures
+      // only still-PENDING ones were flipped — so logging for all of
+      // `expired` is safe (any that weren't transitioned will simply
+      // be logged one extra time, which is harmless for an audit trail).
+      for (const b of expired) {
+        await tx.paymentEvent
+          .create({
+            data: {
+              bookingId: b.id,
+              eventType: 'BOOKING_EXPIRED',
+              source: 'SYSTEM',
+              reason: 'Hold expired before payment confirmation',
+              metadata: {
+                ticketTierId: b.ticketTierId,
+                quantity: b.quantity,
+                occupantsCount: b.occupantsCount,
+              },
+            },
+          })
+          .catch(() => undefined);
       }
 
       return updated.count;

@@ -10,9 +10,17 @@ import {
   bookingsApi,
   BookingsApiError,
   type BookingRecord,
+  type PaymentEventRecord,
 } from '@/lib/bookingsApi';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
-import { CheckCircle2, Clock, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
+import {
+  CheckCircle2,
+  Clock,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  AlertCircle,
+} from 'lucide-react';
 import { toast } from '@/lib/toast';
 
 type NormalizedPaymentMethodType = 'PAYBILL' | 'TILL' | 'PHONE';
@@ -44,7 +52,7 @@ interface BookingWithPayment extends Omit<BookingRecord, 'event'> {
   };
 }
 
-const MAX_HOLD_MS = 5 * 60 * 1000; // 5-minute reservation hold
+const MAX_HOLD_MS = 5 * 60 * 1000;
 const POLL_INTERVAL_MS = 3000;
 
 function normalizeMethodType(raw?: string | null): NormalizedPaymentMethodType {
@@ -155,6 +163,90 @@ function isUnauthorizedError(err: unknown): boolean {
   if (record.status === 401) return true;
   const msg = (record.message || '').toLowerCase();
   return msg.includes('unauthorized') || msg.includes('401');
+}
+
+const EVENT_LABELS: Record<string, string> = {
+  BOOKING_CREATED: 'Booking created',
+  SMS_PARSED: 'M-Pesa SMS parsed',
+  SMS_PARSE_FAILED: 'Could not read SMS',
+  DESTINATION_MISMATCH: 'Wrong recipient',
+  AMOUNT_MISMATCH: 'Amount too low',
+  CLAIM_PENDING_REVIEW: 'Awaiting reconciliation',
+  LEDGER_MATCHED: 'Payment matched',
+  LEDGER_SHORTCODE_MISMATCH: 'Ledger recipient mismatch',
+  LEDGER_AMOUNT_MISMATCH: 'Ledger amount mismatch',
+  BOOKING_CONFIRMED: 'Booking confirmed',
+  BOOKING_CANCELLED: 'Booking cancelled',
+  BOOKING_EXPIRED: 'Hold expired',
+  TICKET_CHECKED_IN: 'Ticket checked in',
+  SMS_REPLAY_SAME_BOOKING: 'SMS re-submitted',
+  RECEIPT_ALREADY_CLAIMED: 'Receipt already claimed',
+  RECEIPT_CLAIM_RACE_LOST: 'Receipt claimed concurrently',
+};
+
+function eventTone(eventType: string): string {
+  if (eventType.includes('MISMATCH') || eventType.includes('FAILED') || eventType.includes('RACE_LOST') || eventType.includes('ALREADY_CLAIMED')) {
+    return 'bg-red-500';
+  }
+  if (eventType === 'BOOKING_CONFIRMED' || eventType === 'LEDGER_MATCHED') {
+    return 'bg-emerald-500';
+  }
+  if (eventType.includes('PENDING')) {
+    return 'bg-amber-500';
+  }
+  return 'bg-slate-400';
+}
+
+interface PaymentTimelineProps {
+  events: PaymentEventRecord[];
+}
+
+function PaymentTimeline({ events }: PaymentTimelineProps) {
+  if (events.length === 0) return null;
+
+  return (
+    <section className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#3A3A3A] p-5 space-y-4">
+      <div>
+        <h3 className="font-bold text-slate-900 dark:text-white">
+          Payment Timeline
+        </h3>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+          Full history of what happened to this payment.
+        </p>
+      </div>
+      <div className="space-y-3">
+        {events.map((event) => (
+          <div key={event.id} className="flex gap-3">
+            <div
+              className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${eventTone(event.eventType)}`}
+            />
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-medium text-slate-800 dark:text-slate-100">
+                {EVENT_LABELS[event.eventType] ?? event.eventType}
+              </div>
+              {event.reason && (
+                <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 break-words">
+                  {event.reason}
+                </div>
+              )}
+              {event.receiptCode && (
+                <div className="text-xs font-mono text-slate-400 dark:text-slate-500 mt-0.5">
+                  {event.receiptCode}
+                  {event.amountKes ? ` · KES ${event.amountKes}` : ''}
+                </div>
+              )}
+              <div className="text-xs text-slate-400 dark:text-slate-500 mt-1">
+                {new Date(event.createdAt).toLocaleString('en-KE', {
+                  dateStyle: 'medium',
+                  timeStyle: 'short',
+                })}
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 interface SmsVerificationCardProps {
@@ -292,6 +384,7 @@ export default function BookingPaymentPage() {
   const [error, setError] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [events, setEvents] = useState<PaymentEventRecord[]>([]);
 
   const [smsText, setSmsText] = useState('');
   const [claimedReceiptCode, setClaimedReceiptCode] = useState<string | null>(
@@ -344,6 +437,16 @@ export default function BookingPaymentPage() {
     }
   }, []);
 
+  const fetchPaymentEvents = useCallback(async () => {
+    if (!bookingId) return;
+    try {
+      const list = await bookingsApi.getPaymentEvents(bookingId);
+      if (mountedRef.current) setEvents(list);
+    } catch {
+      // Timeline is optional — don't fail the page if it 404s or errors
+    }
+  }, [bookingId]);
+
   const fetchLatestBooking = useCallback(
     async (mode: 'initial' | 'poll' | 'manual') => {
       if (!bookingId) return null;
@@ -388,20 +491,20 @@ export default function BookingPaymentPage() {
 
   useEffect(() => {
     setLoading(true);
-    void fetchLatestBooking('initial').finally(() => {
+    void Promise.all([fetchLatestBooking('initial'), fetchPaymentEvents()]).finally(() => {
       if (mountedRef.current) setLoading(false);
     });
-  }, [fetchLatestBooking]);
+  }, [fetchLatestBooking, fetchPaymentEvents]);
 
   const handleManualRefresh = useCallback(async () => {
     if (refreshing || verifying || success) return;
     setRefreshing(true);
     try {
-      await fetchLatestBooking('manual');
+      await Promise.all([fetchLatestBooking('manual'), fetchPaymentEvents()]);
     } finally {
       if (mountedRef.current) setRefreshing(false);
     }
-  }, [fetchLatestBooking, refreshing, verifying, success]);
+  }, [fetchLatestBooking, fetchPaymentEvents, refreshing, verifying, success]);
 
   useEffect(() => {
     if (success) return;
@@ -530,6 +633,7 @@ export default function BookingPaymentPage() {
           res.message ||
             'Receipt recorded. Waiting for M-Pesa ledger match before confirming tickets.',
         );
+        void fetchPaymentEvents();
         return;
       }
 
@@ -552,13 +656,35 @@ export default function BookingPaymentPage() {
         );
         return;
       }
-      const message =
-        err instanceof BookingsApiError
-          ? err.message
-          : err instanceof Error
+
+      // Fix 1 + Fix 2 — 409 means the receipt is already claimed by another
+      // booking (race condition the backend now handles cleanly). 400 means
+      // the booking expired or was cancelled between renders.
+      if (err instanceof BookingsApiError) {
+        if (err.status === 409) {
+          setErrorMsg(
+            'This M-Pesa receipt has already been claimed by another booking. Use a different receipt or contact support.',
+          );
+          toast.error(
+            'Receipt already claimed',
+            'This M-Pesa receipt code belongs to another booking.',
+          );
+        } else if (err.status === 400) {
+          setErrorMsg(err.message);
+          // Refresh to show the current booking state (probably expired).
+          void fetchLatestBooking('manual');
+        } else {
+          setErrorMsg(err.message);
+        }
+      } else {
+        const message =
+          err instanceof Error
             ? err.message
             : 'Failed to verify M-Pesa message. Please check the text and try again.';
-      setErrorMsg(message);
+        setErrorMsg(message);
+      }
+      // Refresh the event timeline to show what just happened
+      void fetchPaymentEvents();
     } finally {
       if (mountedRef.current) setVerifying(false);
     }
@@ -849,6 +975,9 @@ export default function BookingPaymentPage() {
             </div>
           )}
         </section>
+
+        {/* Fix 8 — payment timeline */}
+        <PaymentTimeline events={events} />
       </div>
     </AttendeePageShell>
   );

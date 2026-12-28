@@ -237,6 +237,8 @@ export class C2bTicketPaymentService {
         where: { receiptCode },
       });
 
+      const isNewLedger = !ledgerTx;
+
       if (!ledgerTx) {
         try {
           ledgerTx = await tx.mpesaLedgerTransaction.create({
@@ -270,6 +272,26 @@ export class C2bTicketPaymentService {
           `Unable to record ledger transaction ${receiptCode}`,
         );
       }
+
+      // ── Fix 8 — log C2B callback receipt ──
+      await tx.paymentEvent
+        .create({
+          data: {
+            ledgerId: ledgerTx.id,
+            eventType: isNewLedger
+              ? 'C2B_LEDGER_RECEIVED'
+              : 'C2B_LEDGER_UPDATED',
+            source: 'C2B_CALLBACK',
+            receiptCode,
+            amountKes,
+            metadata: {
+              shortcode,
+              accountRef,
+              isNewLedger,
+            },
+          },
+        })
+        .catch(() => undefined);
 
       const existingClaim = await tx.paymentClaim.findFirst({
         where: {
@@ -340,6 +362,21 @@ export class C2bTicketPaymentService {
             },
           });
         }
+        // ── Fix 8 — log amount mismatch ──
+        await tx.paymentEvent
+          .create({
+            data: {
+              bookingId: booking.id,
+              ledgerId: ledgerTx.id,
+              claimId: existingClaim?.id ?? null,
+              eventType: 'C2B_AMOUNT_MISMATCH',
+              source: 'C2B_CALLBACK',
+              receiptCode,
+              amountKes,
+              reason: `Expected ${booking.totalAmountKes}, got ${amountKes}`,
+            },
+          })
+          .catch(() => undefined);
         return {
           status: 'DISPUTED' as const,
           receiptCode,
@@ -359,6 +396,7 @@ export class C2bTicketPaymentService {
         },
       });
 
+      let verifiedClaimId: string | null = existingClaim?.id ?? null;
       if (existingClaim) {
         await tx.paymentClaim.update({
           where: { id: existingClaim.id },
@@ -369,7 +407,7 @@ export class C2bTicketPaymentService {
           },
         });
       } else {
-        await tx.paymentClaim.create({
+        const newClaim = await tx.paymentClaim.create({
           data: {
             bookingId: booking.id,
             userId: booking.attendeeId,
@@ -378,7 +416,9 @@ export class C2bTicketPaymentService {
             smsSha256: `c2b:${receiptCode}`,
             status: PaymentClaimStatus.VERIFIED,
           },
+          select: { id: true },
         });
+        verifiedClaimId = newClaim.id;
       }
 
       await tx.payment.upsert({
@@ -410,7 +450,36 @@ export class C2bTicketPaymentService {
         },
       });
 
+      // ── Fix 8 — log ledger allocation ──
+      await tx.paymentEvent
+        .create({
+          data: {
+            bookingId: booking.id,
+            ledgerId: ledgerTx.id,
+            claimId: verifiedClaimId,
+            eventType: 'C2B_LEDGER_ALLOCATED',
+            source: 'C2B_CALLBACK',
+            receiptCode,
+            amountKes: amountKes > 0 ? amountKes : booking.totalAmountKes,
+          },
+        })
+        .catch(() => undefined);
+
       await this.bookingsService.confirmBookingPayment(booking.id, tx);
+
+      // ── Fix 8 — log booking confirmation ──
+      await tx.paymentEvent
+        .create({
+          data: {
+            bookingId: booking.id,
+            claimId: verifiedClaimId,
+            eventType: 'BOOKING_CONFIRMED',
+            source: 'C2B_CALLBACK',
+            receiptCode,
+            metadata: { via: 'C2B_CALLBACK' },
+          },
+        })
+        .catch(() => undefined);
 
       return {
         status: 'ALLOCATED' as const,
