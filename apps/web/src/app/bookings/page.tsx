@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Button } from '@/components/ui';
 import { AttendeePageShell } from '@/components/layout/AttendeePageShell';
+import { ProtectedRoute } from '@/components/auth/ProtectedRoute';
 import {
   bookingsApi,
   BookingsApiError,
@@ -272,7 +273,7 @@ function BookingCard({
   );
 }
 
-export default function BookingsPage() {
+function BookingsContent() {
   const { t } = useLanguage();
   const [bookings, setBookings] = useState<BookingRecord[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>('');
@@ -296,7 +297,7 @@ export default function BookingsPage() {
   }, [statusFilter, t]);
 
   useEffect(() => {
-    loadBookings();
+    void loadBookings();
   }, [loadBookings]);
 
   async function handleCancel(id: string) {
@@ -308,8 +309,6 @@ export default function BookingsPage() {
       });
       await loadBookings();
     } catch (err) {
-      // Fix 5 — a concurrent cancel now returns 409 with a friendly message.
-      // Show it, then refresh the list so the user sees the actual current state.
       if (err instanceof BookingsApiError && err.status === 409) {
         setError(err.message);
         await loadBookings();
@@ -397,5 +396,13 @@ export default function BookingsPage() {
         )}
       </div>
     </AttendeePageShell>
+  );
+}
+
+export default function BookingsPage() {
+  return (
+    <ProtectedRoute>
+      <BookingsContent />
+    </ProtectedRoute>
   );
 }

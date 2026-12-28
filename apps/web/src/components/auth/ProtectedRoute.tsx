@@ -1,23 +1,27 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { useRouter, usePathname } from 'next/navigation';
+import { useEffect, useState, type ReactNode } from 'react';
+import { usePathname, useRouter } from 'next/navigation';
 import { isLoggedIn } from '@/lib/auth';
 import { FullPageLoader } from '@/components/ui/Loader';
 
-interface ProtectedRouteProps {
-  children: React.ReactNode;
+export interface ProtectedRouteProps {
+  children: ReactNode;
   redirectTo?: string;
 }
 
-export function ProtectedRoute({ children, redirectTo = '/login' }: ProtectedRouteProps) {
+export function ProtectedRoute({
+  children,
+  redirectTo = '/login',
+}: ProtectedRouteProps) {
   const router = useRouter();
   const pathname = usePathname();
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
     if (!isLoggedIn()) {
-      router.replace(`${redirectTo}?next=${encodeURIComponent(pathname)}`);
+      const target = pathname || '/';
+      router.replace(`${redirectTo}?next=${encodeURIComponent(target)}`);
     } else {
       setReady(true);
     }
@@ -29,3 +33,5 @@ export function ProtectedRoute({ children, redirectTo = '/login' }: ProtectedRou
 
   return <>{children}</>;
 }
+
+export default ProtectedRoute;

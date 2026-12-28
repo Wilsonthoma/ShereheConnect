@@ -11,6 +11,7 @@ import {
 import { useLanguage } from '@/lib/i18n/LanguageContext';
 import { Button } from '@/components/ui';
 import { AttendeePageShell } from '@/components/layout/AttendeePageShell';
+import { ProtectedRoute } from '@/components/auth/ProtectedRoute';
 
 export interface TicketPassEntry {
   booking: BookingRecord;
@@ -248,7 +249,7 @@ const TicketPassList = dynamic(() => Promise.resolve(TicketPassListImpl), {
   ),
 });
 
-export default function TicketsPage() {
+function TicketsContent() {
   const { t, language } = useLanguage();
   const localeTag = language === 'sw' ? 'sw-KE' : 'en-KE';
 
@@ -422,5 +423,13 @@ export default function TicketsPage() {
         )}
       </div>
     </AttendeePageShell>
+  );
+}
+
+export default function TicketsPage() {
+  return (
+    <ProtectedRoute>
+      <TicketsContent />
+    </ProtectedRoute>
   );
 }

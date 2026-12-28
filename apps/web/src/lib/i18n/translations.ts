@@ -91,6 +91,57 @@ const en = {
   'org.benefit4': 'Scan tickets',
   'org.cta': 'Start Organizing',
 
+  // ---------- Organizers Page ----------
+  'organizers.hero.line1': 'Host Events That',
+  'organizers.hero.line2': 'People Remember',
+  'organizers.hero.subtitle':
+    'ShereheConnect gives you everything you need to create, promote, and manage successful events across Kenya.',
+  'organizers.hero.ctaPrimary': 'Start Organizing',
+  'organizers.hero.ctaSecondary': 'Browse Events',
+  'organizers.benefits.heading': 'Everything You Need',
+  'organizers.benefits.subtitle':
+    'Powerful tools built for Kenyan event organizers.',
+  'organizers.benefit1.title': 'Easy Event Creation',
+  'organizers.benefit1.desc': 'Build and publish events in minutes.',
+  'organizers.benefit1.detail':
+    'Configure single passes, group bundles, capacity pools, schedules, and venue details from one clean flow.',
+  'organizers.benefit2.title': 'M-Pesa Payments',
+  'organizers.benefit2.desc': 'Attendees pay directly to your account.',
+  'organizers.benefit2.detail':
+    'Support mobile payment flows with clear booking references and 15-minute reservation holds to reduce unpaid drop-offs.',
+  'organizers.benefit3.title': 'Real-Time Tracking',
+  'organizers.benefit3.desc': 'See sales and attendees as they happen.',
+  'organizers.benefit3.detail':
+    'Monitor ticket tier movement, pending holds, and confirmed bookings live as guests reserve spots.',
+  'organizers.benefit4.title': 'Attendee Management',
+  'organizers.benefit4.desc': 'Message, export, and check-in attendees.',
+  'organizers.benefit4.detail':
+    'Keep track of individual and group occupants, issue unique e-ticket codes, and verify passes smoothly at the gate.',
+  'organizers.benefit5.title': 'Analytics',
+  'organizers.benefit5.desc': 'Understand your audience and revenue.',
+  'organizers.benefit5.detail':
+    'Review ticket performance by tier, county reach, and conversion trends to plan stronger future editions.',
+  'organizers.benefit6.title': 'Verified Platform',
+  'organizers.benefit6.desc': 'Every event reviewed before going live.',
+  'organizers.benefit6.detail':
+    'Build attendee trust with clear event listings, accurate venue info, and reliable ticket delivery.',
+  'organizers.workflow.heading': 'How Hosting Works',
+  'organizers.workflow.subtitle':
+    'Go from draft event to gate check-in in three straightforward steps.',
+  'organizers.step1.title': 'Set Up Tiers & Schedule',
+  'organizers.step1.desc':
+    'Publish your event details, venue, dates, and individual or group ticket tiers.',
+  'organizers.step2.title': 'Collect & Confirm Bookings',
+  'organizers.step2.desc':
+    'Guests reserve tickets with clear payment instructions and automatic e-ticket issuance.',
+  'organizers.step3.title': 'Check In at the Gate',
+  'organizers.step3.desc':
+    'Validate e-ticket codes and QR tokens quickly as attendees arrive.',
+  'organizers.cta.heading': 'Ready to get started?',
+  'organizers.cta.subtitle':
+    'Create your organizer account today and start selling tickets.',
+  'organizers.cta.button': 'Create Organizer Account',
+
   // ---------- CTA Band ----------
   'cta.heading.line1': 'Ready to discover your',
   'cta.heading.line2a': 'next',
@@ -111,6 +162,7 @@ const en = {
   'footer.events': 'Events',
   'footer.browseEvents': 'Browse Events',
   'footer.myTickets': 'My Tickets',
+  'footer.myBookings': 'My Bookings',
   'footer.forOrganizers': 'For Organizers',
   'footer.wishlist': 'Wishlist',
   'footer.getInTouch': 'Get in Touch',
@@ -155,6 +207,7 @@ const en = {
   'events.cat.business': 'Business',
 
   // ---------- Common / Shared Labels ----------
+  'common.backHome': 'Back to Home',
   'common.free': 'FREE',
   'common.tba': 'TBA',
   'common.kenya': 'Kenya',
@@ -271,6 +324,125 @@ const en = {
   'tickets.aside.selectPrompt': 'Select a ticket to inspect its pass details.',
   'tickets.error.load': 'Failed to load e-tickets',
 
+  // ---------- About Page ----------
+  'about.subtitle': 'Connecting event organizers and attendees across Kenya with smooth ticketing, mobile payments, and live event tools.',
+  'about.missionTitle': 'Our Mission',
+  'about.missionBody': 'Make discovering, booking, and hosting memorable events effortless for both creators and guests.',
+  'about.organizersTitle': 'Built for Organizers',
+  'about.organizersBody': 'Real-time ticket tracking, instant payment confirmations, and streamlined check-in workflows.',
+  'about.attendeesTitle': 'Built for Attendees',
+  'about.attendeesBody': 'Fast checkout, clear booking status, and easy access to tickets and event updates.',
+  'about.ctaTitle': 'Planning an upcoming event?',
+  'about.ctaBody': 'Explore organizer tools or reach out to our team.',
+
+  // ---------- Contact Page ----------
+  'contact.subtitle': 'Have a question about bookings, payments, or hosting an event? Send us a message.',
+  'contact.nameLabel': 'Full Name',
+  'contact.emailLabel': 'Email Address',
+  'contact.messageLabel': 'Message',
+  'contact.submit': 'Send Message',
+  'contact.sentTitle': 'Message received',
+  'contact.sentBody': 'Thanks for reaching out to ShereheConnect. Our team will get back to you soon.',
+  'contact.sendAnother': 'Send another message',
+  'contact.directTitle': 'Direct Channels',
+  'contact.locationLabel': 'Location',
+  'contact.supportLabel': 'Support Email',
+
+  // ---------- Customer Stories Page ----------
+  'customerStories.subtitle':
+    'How event hosts and attendees across Kenya use ShereheConnect for smooth bookings and check-ins.',
+  'customerStories.story1.name': 'Nairobi Sound & Culture Collective',
+  'customerStories.story1.role': 'Music & Arts Organizer',
+  'customerStories.story1.quote':
+    'Clear booking references and fast gate check-ins kept entry moving smoothly even during peak arrival hours.',
+  'customerStories.story2.name': 'Rift Valley Tech & Product Meetup',
+  'customerStories.story2.role': 'Conference Host',
+  'customerStories.story2.quote':
+    'Attendees could discover sessions, reserve tickets quickly, and view pass details without friction.',
+  'customerStories.story3.name': 'Wanjiku M.',
+  'customerStories.story3.role': 'Event Attendee',
+  'customerStories.story3.quote':
+    'Having my bookings and e-tickets in one place—and switching between English and Kiswahili—makes attending events easy.',
+
+  // ---------- Blog Page ----------
+  'blog.subtitle': 'Stories, product updates, and practical guides for event hosts and attendees.',
+  'blog.readMore': 'Read guide',
+  'blog.post1.category': 'Organizers',
+  'blog.post1.title': 'Tips for Fast Gate Check-Ins and Ticket Verification',
+  'blog.post1.summary': 'How organizers reduce queues and keep attendees moving smoothly at peak hours.',
+  'blog.post2.category': 'Payments',
+  'blog.post2.title': 'Handling STK Push Prompts and Payment Status Clearly',
+  'blog.post2.summary': 'Best practices for clear payment prompts, retries, and booking confirmation states.',
+  'blog.post3.category': 'Community',
+  'blog.post3.title': 'Building Repeat Attendance for Local Meetups and Shows',
+  'blog.post3.summary': 'Practical ways to turn first-time guests into regular community members.',
+
+  // ---------- Careers Page ----------
+  'careers.subtitle': 'Help us build reliable event discovery, ticketing, and payment experiences.',
+  'careers.apply': 'Get in Touch',
+  'careers.role1.title': 'Full-Stack Engineer (Next.js & TypeScript)',
+  'careers.role1.location': 'Nairobi / Hybrid',
+  'careers.role1.type': 'Full-time',
+  'careers.role2.title': 'Product Designer (Web & Mobile)',
+  'careers.role2.location': 'Nairobi / Remote',
+  'careers.role2.type': 'Full-time',
+  'careers.role3.title': 'Organizer Partnerships & Support Lead',
+  'careers.role3.location': 'Nairobi',
+  'careers.role3.type': 'Full-time',
+
+  // ---------- Help Page ----------
+  'help.subtitle': 'Find answers on bookings, tickets, payments, and account settings.',
+  'help.searchLabel': 'Filter help topics',
+  'help.searchPlaceholder': 'Search tickets, payments, profile...',
+  'help.ticketsTitle': 'Bookings & Tickets',
+  'help.ticketsDesc': 'View active bookings, access tickets, and check past events.',
+  'help.paymentsTitle': 'Payments & Subscriptions',
+  'help.paymentsDesc': 'Check payment status, retries, and organizer plan billing.',
+  'help.accountTitle': 'Account & Profile',
+  'help.accountDesc': 'Update profile details, language preferences, and sign-in.',
+  'help.faqTitle': 'Frequently Asked Questions',
+  'help.faqDesc': 'Quick answers to common attendee and organizer questions.',
+
+  // ---------- FAQ Page ----------
+  'faq.subtitle': 'Quick answers to common questions about events, bookings, and accounts.',
+  'faq.q1': 'Where can I view my tickets after booking?',
+  'faq.a1': 'Sign in and open My Tickets or My Bookings from the account menu or mobile navigation.',
+  'faq.q2': 'What if my payment prompt times out or stays pending?',
+  'faq.a2': 'Wait a moment for status polling to refresh, or return to the booking payment page to retry.',
+  'faq.q3': 'How do I switch between English and Kiswahili?',
+  'faq.a3': 'Use the language selector in the top navbar or inside the mobile menu accordion.',
+  'faq.q4': 'How can I host events as an organizer?',
+  'faq.a4': 'Visit the Why ShereheConnect / For Organizers section or register an organizer account to manage events and plans.',
+
+  // ---------- Privacy, Terms & Cookies Pages ----------
+  'privacy.subtitle': 'How ShereheConnect collects, uses, and protects your account and booking information.',
+  'privacy.lastUpdated': 'Last updated: December 2026',
+  'privacy.s1.title': '1. Information We Collect',
+  'privacy.s1.body': 'We collect basic profile information, booking records, payment status references, and preferences such as selected language and theme.',
+  'privacy.s2.title': '2. How We Use Your Information',
+  'privacy.s2.body': 'Your details are used to issue tickets, process bookings, support organizers and attendees, and maintain platform security.',
+  'privacy.s3.title': '3. Your Choices & Controls',
+  'privacy.s3.body': 'You can review or update your account information from your profile and settings pages, or contact us with privacy requests.',
+
+  'terms.subtitle': 'Rules and terms governing use of ShereheConnect by attendees and event organizers.',
+  'terms.lastUpdated': 'Last updated: December 2026',
+  'terms.s1.title': '1. Using the Platform',
+  'terms.s1.body': 'By accessing ShereheConnect, you agree to provide accurate account details and use event listings, bookings, and tools lawfully.',
+  'terms.s2.title': '2. Bookings, Payments & Event Changes',
+  'terms.s2.body': 'Event schedules, ticket availability, and refund or reschedule rules are set by event organizers alongside applicable platform policies.',
+  'terms.s3.title': '3. Account Responsibility',
+  'terms.s3.body': 'You are responsible for keeping your sign-in credentials secure and notifying us if you suspect unauthorized account activity.',
+
+  'cookies.subtitle':
+    'How ShereheConnect uses browser storage and cookies to remember your preferences and keep sessions working.',
+  'cookies.lastUpdated': 'Last updated: December 2026',
+  'cookies.s1.title': '1. Essential & Preference Storage',
+  'cookies.s1.body':
+    'We use browser storage and cookies to keep authentication sessions active, save your language selection (English or Kiswahili), and preserve theme settings.',
+  'cookies.s2.title': '2. Managing Cookies & Storage',
+  'cookies.s2.body':
+    'You can clear or block cookies in your browser settings at any time. Clearing storage may sign you out or reset your saved language and theme preferences.',
+
   // ---------- Features ----------
   'feature.general': 'General Admission',
   'feature.standard': 'Standard Entry',
@@ -373,6 +545,57 @@ const sw: Record<keyof typeof en, string> = {
   'org.benefit4': 'Changanua tiketi',
   'org.cta': 'Anza Kuandaa',
 
+  // ---------- Organizers Page ----------
+  'organizers.hero.line1': 'Andaa Matukio',
+  'organizers.hero.line2': 'Yanayokumbukwa',
+  'organizers.hero.subtitle':
+    'ShereheConnect inakupa kila unachohitaji kuunda, kutangaza, na kusimamia matukio yenye mafanikio kote Kenya.',
+  'organizers.hero.ctaPrimary': 'Anza Kuandaa',
+  'organizers.hero.ctaSecondary': 'Vinjari Matukio',
+  'organizers.benefits.heading': 'Kila Unachohitaji',
+  'organizers.benefits.subtitle':
+    'Zana imara zilizoundwa kwa ajili ya waandaaji wa matukio nchini Kenya.',
+  'organizers.benefit1.title': 'Uundaji Rahisi wa Tukio',
+  'organizers.benefit1.desc': 'Unda na kuchapisha matukio kwa dakika chache.',
+  'organizers.benefit1.detail':
+    'Sanidi tiketi za mtu mmoja, vifurushi vya vikundi, idadi ya nafasi, ratiba, na maelezo ya ukumbi sehemu moja.',
+  'organizers.benefit2.title': 'Malipo ya M-Pesa',
+  'organizers.benefit2.desc': 'Wahudhuriaji hulipa moja kwa moja kwenye akaunti yako.',
+  'organizers.benefit2.detail':
+    'Saidia malipo ya simu yenye kumbukumbu wazi za uhifadhi na hifadhi ya dakika 15 ili kupunguza nafasi zisizolipiwa.',
+  'organizers.benefit3.title': 'Ufuatiliaji wa Wakati Halisi',
+  'organizers.benefit3.desc': 'Ona mauzo na wahudhuriaji kadri yanavyotokea.',
+  'organizers.benefit3.detail':
+    'Fuatilia mwenendo wa madaraja ya tiketi, hifadhi zinazosubiri, na nafasi zilizothibitishwa moja kwa moja.',
+  'organizers.benefit4.title': 'Usimamizi wa Wahudhuriaji',
+  'organizers.benefit4.desc': 'Wasiliana, pakua orodha, na kagua wahudhuriaji.',
+  'organizers.benefit4.detail':
+    'Fuatilia washiriki wa kibinafsi na wa vikundi, toa misimbo ya tiketi za kielektroniki, na kagua langoni kwa urahisi.',
+  'organizers.benefit5.title': 'Uchambuzi wa Takwimu',
+  'organizers.benefit5.desc': 'Elewa hadhira yako na mapato.',
+  'organizers.benefit5.detail':
+    'Kagua mauzo kwa kila daraja la tiketi, usambazaji wa kaunti, na mwenendo wa mahudhurio kwa matukio yajayo.',
+  'organizers.benefit6.title': 'Jukwaa Lililothibitishwa',
+  'organizers.benefit6.desc': 'Kila tukio hukaguliwa kabla ya kuchapishwa.',
+  'organizers.benefit6.detail':
+    'Jenga imani ya wahudhuriaji kupitia matangazo wazi, taarifa sahihi za ukumbi, na utoaji wa tiketi wa kuaminika.',
+  'organizers.workflow.heading': 'Jinsi Uandaaji Unavyofanya Kazi',
+  'organizers.workflow.subtitle':
+    'Toka kwenye rasimu ya tukio hadi ukaguzi langoni kwa hatua tatu rahisi.',
+  'organizers.step1.title': 'Weka Madaraja na Ratiba',
+  'organizers.step1.desc':
+    'Chapisha maelezo ya tukio, ukumbi, tarehe, na tiketi za mtu mmoja au vikundi.',
+  'organizers.step2.title': 'Pokea na Thibitisha Nafasi',
+  'organizers.step2.desc':
+    'Wageni huhifadhi tiketi wakiwa na maelekezo wazi ya malipo na utoaji wa tiketi za kielektroniki.',
+  'organizers.step3.title': 'Kagua Wageni Langoni',
+  'organizers.step3.desc':
+    'Thibitisha misimbo ya tiketi za kielektroniki na tokeni za QR haraka wageni wanapowasili.',
+  'organizers.cta.heading': 'Uko tayari kuanza?',
+  'organizers.cta.subtitle':
+    'Fungua akaunti yako ya mwandaaji leo na uanze kuuza tiketi.',
+  'organizers.cta.button': 'Fungua Akaunti ya Mwandaaji',
+
   // ---------- CTA Band ----------
   'cta.heading.line1': 'Uko tayari kugundua',
   'cta.heading.line2a': 'uzoefu wako',
@@ -393,6 +616,7 @@ const sw: Record<keyof typeof en, string> = {
   'footer.events': 'Matukio',
   'footer.browseEvents': 'Vinjari Matukio',
   'footer.myTickets': 'Tiketi Zangu',
+  'footer.myBookings': 'Uhifadhi Wangu',
   'footer.forOrganizers': 'Kwa Waandaaji',
   'footer.wishlist': 'Orodha ya Matamanio',
   'footer.getInTouch': 'Wasiliana Nasi',
@@ -437,6 +661,7 @@ const sw: Record<keyof typeof en, string> = {
   'events.cat.business': 'Biashara',
 
   // ---------- Common / Shared Labels ----------
+  'common.backHome': 'Rudi Nyumbani',
   'common.free': 'BURE',
   'common.tba': 'Itatangazwa',
   'common.kenya': 'Kenya',
@@ -552,6 +777,125 @@ const sw: Record<keyof typeof en, string> = {
   'tickets.aside.singleAdmissionNote': 'Kila tiketi ya kielektroniki inaweza kutumika mara moja pekee langoni.',
   'tickets.aside.selectPrompt': 'Chagua tiketi ili kuona maelezo yake.',
   'tickets.error.load': 'Imeshindwa kupakia tiketi za kielektroniki',
+
+  // ---------- About Page ----------
+  'about.subtitle': 'Tunaunganisha waandaaji wa matukio na wahudhuriaji kote Kenya kwa tiketi rahisi, malipo ya simu, na zana za matukio.',
+  'about.missionTitle': 'Dhamira Yetu',
+  'about.missionBody': 'Kurahisisha ugunduzi, uhifadhi, na uandaaji wa matukio bora kwa waandaaji na wageni.',
+  'about.organizersTitle': 'Kwa Waandaaji',
+  'about.organizersBody': 'Ufuatiliaji wa tiketi kwa wakati halisi, uthibitisho wa malipo, na ukaguzi wa haraka langoni.',
+  'about.attendeesTitle': 'Kwa Wahudhuriaji',
+  'about.attendeesBody': 'Malipo ya haraka, hali wazi ya nafasi ulizohifadhi, na ufikiaji rahisi wa tiketi.',
+  'about.ctaTitle': 'Unapanga tukio hivi karibuni?',
+  'about.ctaBody': 'Angalia zana za waandaaji au wasiliana na timu yetu.',
+
+  // ---------- Contact Page ----------
+  'contact.subtitle': 'Una swali kuhusu nafasi, malipo, au kuandaa tukio? Tutumie ujumbe.',
+  'contact.nameLabel': 'Jina Kamili',
+  'contact.emailLabel': 'Barua Pepe',
+  'contact.messageLabel': 'Ujumbe',
+  'contact.submit': 'Tuma Ujumbe',
+  'contact.sentTitle': 'Ujumbe umepokelewa',
+  'contact.sentBody': 'Asante kwa kuwasiliana na ShereheConnect. Timu yetu itakujibu hivi karibuni.',
+  'contact.sendAnother': 'Tuma ujumbe mwingine',
+  'contact.directTitle': 'Njia za Mawasiliano',
+  'contact.locationLabel': 'Mahali',
+  'contact.supportLabel': 'Barua Pepe ya Usaidizi',
+
+  // ---------- Customer Stories Page ----------
+  'customerStories.subtitle':
+    'Jinsi waandaaji na wahudhuriaji kote Kenya wanavyotumia ShereheConnect kwa uhifadhi na ukaguzi rahisi.',
+  'customerStories.story1.name': 'Nairobi Sound & Culture Collective',
+  'customerStories.story1.role': 'Mwandaaji wa Muziki na Sanaa',
+  'customerStories.story1.quote':
+    'Kumbukumbu wazi za uhifadhi na ukaguzi wa haraka langoni zilifanya uingiaji uwe laini hata nyakati za msongamano.',
+  'customerStories.story2.name': 'Rift Valley Tech & Product Meetup',
+  'customerStories.story2.role': 'Mwenyeji wa Kongamano',
+  'customerStories.story2.quote':
+    'Wahudhuriaji waliweza kupata vipindi, kuhifadhi tiketi haraka, na kuona maelezo ya tiketi zao bila usumbufu.',
+  'customerStories.story3.name': 'Wanjiku M.',
+  'customerStories.story3.role': 'Mhudhuriaji wa Matukio',
+  'customerStories.story3.quote':
+    'Kuwa na nafasi zangu na tiketi za kielektroniki sehemu moja—na kubadili kati ya Kiingereza na Kiswahili—kunarahisisha kuhudhuria matukio.',
+
+  // ---------- Blog Page ----------
+  'blog.subtitle': 'Makala, masasisho ya mfumo, na miongozo kwa waandaaji na wahudhuriaji.',
+  'blog.readMore': 'Soma mwongozo',
+  'blog.post1.category': 'Waandaaji',
+  'blog.post1.title': 'Mbinu za Ukaguzi wa Haraka Langoni na Uthibitisho wa Tiketi',
+  'blog.post1.summary': 'Jinsi waandaaji wanavyopunguza foleni na kuwezesha wahudhuriaji kuingia kwa urahisi wakati wa msongamano.',
+  'blog.post2.category': 'Malipo',
+  'blog.post2.title': 'Kushughulikia Ujumbe wa STK Push na Hali ya Malipo kwa Uwazi',
+  'blog.post2.summary': 'Mbinu bora za maelekezo ya malipo, kujaribu tena, na hali ya uthibitisho wa nafasi.',
+  'blog.post3.category': 'Jamii',
+  'blog.post3.title': 'Kujenga Mahudhurio ya Mara kwa Mara kwa Mikutano na Matamasha ya Karibu',
+  'blog.post3.summary': 'Njia za vitendo za kugeuza wageni wa mara ya kwanza kuwa wanachama wa kudumu wa jamii.',
+
+  // ---------- Careers Page ----------
+  'careers.subtitle': 'Tusaidie kujenga uzoefu bora wa matukio, tiketi, na malipo.',
+  'careers.apply': 'Wasiliana Nasi',
+  'careers.role1.title': 'Mhandisi Kamili wa Mfumo (Next.js & TypeScript)',
+  'careers.role1.location': 'Nairobi / Mseto',
+  'careers.role1.type': 'Wakati Wote',
+  'careers.role2.title': 'Mbuni wa Bidhaa (Wavuti na Simu)',
+  'careers.role2.location': 'Nairobi / Mbali',
+  'careers.role2.type': 'Wakati Wote',
+  'careers.role3.title': 'Kiongozi wa Ushirikiano wa Waandaaji na Usaidizi',
+  'careers.role3.location': 'Nairobi',
+  'careers.role3.type': 'Wakati Wote',
+
+  // ---------- Help Page ----------
+  'help.subtitle': 'Pata majibu kuhusu nafasi, tiketi, malipo, na mipangilio ya akaunti.',
+  'help.searchLabel': 'Chuja mada za msaada',
+  'help.searchPlaceholder': 'Tafuta tiketi, malipo, wasifu...',
+  'help.ticketsTitle': 'Nafasi na Tiketi',
+  'help.ticketsDesc': 'Tazama nafasi ulizohifadhi, fungua tiketi, na angalia matukio yaliyopita.',
+  'help.paymentsTitle': 'Malipo na Vifurushi',
+  'help.paymentsDesc': 'Angalia hali ya malipo, kujaribu tena, na malipo ya kifurushi cha mwandaaji.',
+  'help.accountTitle': 'Akaunti na Wasifu',
+  'help.accountDesc': 'Sasisha maelezo ya wasifu, lugha, na kuingia.',
+  'help.faqTitle': 'Maswali Yanayoulizwa Mara kwa Mara',
+  'help.faqDesc': 'Majibu ya haraka kwa maswali ya kawaida ya wageni na waandaaji.',
+
+  // ---------- FAQ Page ----------
+  'faq.subtitle': 'Majibu ya haraka kuhusu matukio, nafasi, na akaunti.',
+  'faq.q1': 'Ninaweza kuona wapi tiketi zangu baada ya kuhifadhi?',
+  'faq.a1': 'Ingia kisha fungua Tiketi Zangu au Uhifadhi Wangu kutoka kwenye menyu ya akaunti au menyu ya simu.',
+  'faq.q2': 'Nifanye nini ikiwa ombi la malipo litachelewa au kubaki likisubiri?',
+  'faq.a2': 'Subiri kidogo ili hali ijisasishe, au rudi kwenye ukurasa wa malipo ya nafasi ili kujaribu tena.',
+  'faq.q3': 'Ninabadilishaje kati ya Kiingereza na Kiswahili?',
+  'faq.a3': 'Tumia kichaguzi cha lugha kilicho kwenye upau wa juu au ndani ya menyu ya simu.',
+  'faq.q4': 'Ninawezaje kuandaa matukio kama mwandaaji?',
+  'faq.a4': 'Tembelea sehemu ya Kwa Nini ShereheConnect / Kwa Waandaaji au sajili akaunti ya mwandaaji kusimamia matukio na vifurushi.',
+
+  // ---------- Privacy, Terms & Cookies Pages ----------
+  'privacy.subtitle': 'Jinsi ShereheConnect inavyokusanya, kutumia, na kulinda taarifa zako.',
+  'privacy.lastUpdated': 'Imesasishwa mwisho: Desemba 2026',
+  'privacy.s1.title': '1. Taarifa Tunazokusanya',
+  'privacy.s1.body': 'Tunakusanya taarifa za msingi za wasifu, kumbukumbu za nafasi, marejeleo ya hali ya malipo, na mapendeleo kama vile lugha na mandhari.',
+  'privacy.s2.title': '2. Jinsi Tunavyotumia Taarifa Zako',
+  'privacy.s2.body': 'Taarifa zako hutumika kutoa tiketi, kuchakata nafasi, kusaidia waandaaji na wahudhuriaji, na kudumisha usalama wa jukwaa.',
+  'privacy.s3.title': '3. Chaguo na Udhibiti Wako',
+  'privacy.s3.body': 'Unaweza kukagua au kusasisha taarifa za akaunti yako kwenye kurasa za wasifu na mipangilio, au kuwasiliana nasi kwa maombi ya faragha.',
+
+  'terms.subtitle': 'Sheria na masharti ya matumizi ya ShereheConnect kwa wahudhuriaji na waandaaji.',
+  'terms.lastUpdated': 'Imesasishwa mwisho: Desemba 2026',
+  'terms.s1.title': '1. Kutumia Jukwaa',
+  'terms.s1.body': 'Kwa kutumia ShereheConnect, unakubali kutoa taarifa sahihi za akaunti na kutumia matangazo ya matukio, nafasi, na zana kwa mujibu wa sheria.',
+  'terms.s2.title': '2. Nafasi, Malipo na Mabadiliko ya Matukio',
+  'terms.s2.body': 'Ratiba za matukio, upatikanaji wa tiketi, na sera za kurejesha pesa au kubadili tarehe huwekwa na waandaaji pamoja na sera za jukwaa.',
+  'terms.s3.title': '3. Wajibu wa Akaunti',
+  'terms.s3.body': 'Unawajibika kutunza usalama wa nywila na taarifa zako za kuingia na kutuarifu ukiona matumizi yasiyoidhinishwa.',
+
+  'cookies.subtitle':
+    'Jinsi ShereheConnect inavyotumia hifadhi ya kivinjari na vidakuzi kuhifadhi mapendeleo yako na kuweka vikao vikiendelea.',
+  'cookies.lastUpdated': 'Imesasishwa mwisho: Desemba 2026',
+  'cookies.s1.title': '1. Hifadhi ya Msingi na Mapendeleo',
+  'cookies.s1.body':
+    'Tunatumia vidakuzi na hifadhi ya kivinjari kuweka vikao vya kuingia hai, kuhifadhi chaguo lako la lugha (Kiingereza au Kiswahili), na kutunza mipangilio ya mandhari.',
+  'cookies.s2.title': '2. Kudhibiti Vidakuzi na Hifadhi',
+  'cookies.s2.body':
+    'Unaweza kufuta au kuzuia vidakuzi kwenye mipangilio ya kivinjari chako wakati wowote. Kufuta hifadhi kunaweza kukutoa kwenye akaunti au kuweka upya lugha na mandhari.',
 
   // ---------- Features ----------
   'feature.general': 'Kiingilio cha Jumla',
