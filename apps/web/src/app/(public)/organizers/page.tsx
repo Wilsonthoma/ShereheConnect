@@ -18,6 +18,11 @@ interface WorkflowStep {
   descKey: string;
 }
 
+interface HostCapability {
+  title: string;
+  description: string;
+}
+
 const BENEFITS: BenefitItem[] = [
   {
     number: '01',
@@ -75,12 +80,29 @@ const WORKFLOW_STEPS: WorkflowStep[] = [
   },
 ];
 
+const CAPABILITIES: HostCapability[] = [
+  {
+    title: 'Clear Event Presentation',
+    description:
+      'Publish schedules, venue information, and ticket tiers in a clean layout that works across mobile and desktop.',
+  },
+  {
+    title: 'Smooth Entry Operations',
+    description:
+      'Keep guest check-in organized so doors open on time and attendees move in without delays.',
+  },
+  {
+    title: 'Audience Continuity',
+    description:
+      'Build momentum across editions and keep guests informed from announcement through event day.',
+  },
+];
+
 export default function OrganizersPage() {
   const { t } = useLanguage();
 
   return (
     <div className="bg-slate-50 dark:bg-[#2B2B2B] text-slate-900 dark:text-white transition-colors duration-300">
-      {/* Hero */}
       <section className="py-16 md:py-24 border-b border-slate-200 dark:border-slate-700">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
           <h1 className="heading-display text-3xl sm:text-4xl lg:text-5xl leading-[1.12] tracking-tight mb-5">
@@ -110,7 +132,6 @@ export default function OrganizersPage() {
         </div>
       </section>
 
-      {/* Benefits */}
       <section className="py-14 md:py-20">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="text-center mb-12">
@@ -150,7 +171,6 @@ export default function OrganizersPage() {
         </div>
       </section>
 
-      {/* Workflow */}
       <section className="py-14 md:py-20 border-t border-slate-200 dark:border-slate-700">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="max-w-2xl mb-10">
@@ -162,7 +182,7 @@ export default function OrganizersPage() {
             </p>
           </div>
 
-          <CardGrid columns={3}>
+          <CardGrid columns={3} className="mb-12">
             {WORKFLOW_STEPS.map((item) => (
               <Card
                 key={item.step}
@@ -183,10 +203,28 @@ export default function OrganizersPage() {
               </Card>
             ))}
           </CardGrid>
+
+          <CardGrid columns={3}>
+            {CAPABILITIES.map((cap) => (
+              <Card
+                key={cap.title}
+                padding="lg"
+                className="bg-white dark:bg-[#3A3A3A] border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+              >
+                <CardBody>
+                  <h3 className="font-bold text-base text-slate-900 dark:text-white mb-1.5">
+                    {cap.title}
+                  </h3>
+                  <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {cap.description}
+                  </p>
+                </CardBody>
+              </Card>
+            ))}
+          </CardGrid>
         </div>
       </section>
 
-      {/* Final CTA */}
       <section className="py-14 md:py-20 border-t border-slate-200 dark:border-slate-700">
         <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
           <h2 className="heading-display text-2xl sm:text-3xl lg:text-4xl text-slate-900 dark:text-white mb-4">

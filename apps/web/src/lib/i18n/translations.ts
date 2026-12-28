@@ -1,4 +1,4 @@
-// src/lib/i18n/translations.ts
+// apps/web/src/lib/i18n/translations.ts
 
 export const LOCALES = ['en', 'sw'] as const;
 export type Locale = (typeof LOCALES)[number];
@@ -915,13 +915,12 @@ const sw: Record<keyof typeof en, string> = {
 // ============================================
 // Registry + types
 // ============================================
-export const dictionaries: Record<Locale, Record<string, string>> = {
+export type TranslationKey = keyof typeof en;
+
+export const dictionaries: Record<Locale, Record<TranslationKey, string>> = {
   en,
   sw,
 };
 
-export type TranslationKey = keyof typeof en;
-
-// Optional: keep the old named export for any
-// component that still imports `translations`.
+// Backward-compatible alias for any component still importing `translations`.
 export const translations = dictionaries;
