@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   BarChart3,
   CreditCard,
+  Wallet,
   UserCircle,
   Settings,
   Gem,
@@ -31,6 +32,7 @@ const NAV_ITEMS = [
   { href: '/organizer/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { href: '/organizer/events', label: 'My Events', icon: Calendar },
   { href: '/organizer/payments', label: 'Payments', icon: CreditCard },
+  { href: '/organizer/payouts', label: 'Payouts', icon: Wallet },
   { href: '/organizer/profile', label: 'Profile', icon: UserCircle },
   { href: '/organizer/analytics', label: 'Analytics', icon: BarChart3 },
 ];

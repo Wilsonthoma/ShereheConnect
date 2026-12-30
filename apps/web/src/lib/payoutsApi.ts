@@ -1,45 +1,87 @@
-import { getToken, refreshAccessToken } from '@/lib/auth';
+import { api } from '@/lib/api';
+import { getToken } from '@/lib/auth';
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, '') || 'http://localhost:3001';
-
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  let token = getToken();
-  const headers = new Headers(options.headers);
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-  headers.set('Content-Type', 'application/json');
-  let response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers, cache: 'no-store' });
-  if (response.status === 401) {
-    token = await refreshAccessToken();
-    if (token) {
-      headers.set('Authorization', `Bearer ${token}`);
-      response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers, cache: 'no-store' });
-    }
-  }
-  if (!response.ok) throw new Error(await response.text());
-  return response.json();
-}
+export type PayoutStatus =
+  | 'PENDING'
+  | 'PROCESSING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'REVERSED';
 
 export interface OrganizerPayout {
   id: string;
+  organizerId: string;
+  periodStart: string;
+  periodEnd: string;
   grossKes: number;
   feeKes: number;
   netKes: number;
+  feeRateBps: number;
   mpesaPhone: string;
-  b2cReceipt?: string | null;
-  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'REVERSED';
-  processedAt?: string | null;
+  b2cReceipt: string | null;
+  status: PayoutStatus;
+  failureReason: string | null;
+  processedAt: string | null;
   createdAt: string;
-  _count?: { bookings: number };
+  _count?: { bookings: number; ledger: number };
+  organizer?: { id: string; businessName: string; payoutPhone: string | null };
+}
+
+export interface PendingSettlementSummary {
+  unsettledCount: number;
+  unsettledGrossKes: number;
+  nextEligibleAt: string | null;
+}
+
+export interface PlatformSetting {
+  key: string;
+  value: string;
+  updatedAt: string;
+}
+
+function token(): string | null {
+  return getToken();
+}
+
+function statusQuery(status?: PayoutStatus): string {
+  return status ? `?status=${encodeURIComponent(status)}` : '';
 }
 
 export const payoutsApi = {
-  listMyPayouts: (filter?: { status?: string }) => request<OrganizerPayout[]>(`/payouts/me${filter?.status ? `?status=${filter.status}` : ''}`),
-  getMyPayoutSummary: () => request<{ unsettledCount: number; unsettledGrossKes: number; nextEligibleAt: string | null }>('/payouts/me/summary'),
-  getPayoutDetail: (id: string) => request<any>(`/payouts/${encodeURIComponent(id)}`),
-  updatePayoutPhone: (phone: string) => request<any>('/payouts/me/phone', { method: 'PATCH', body: JSON.stringify({ phone }) }),
-  listAllPayouts: (filter?: { status?: string }) => request<OrganizerPayout[]>(`/admin/payouts${filter?.status ? `?status=${filter.status}` : ''}`),
-  runPayouts: () => request<any>('/admin/payouts/run', { method: 'POST' }),
-  retryPayout: (id: string) => request<any>(`/admin/payouts/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
-  getSettings: () => request<any[]>('/admin/settings'),
-  setSetting: (key: string, value: string) => request<any>('/admin/settings', { method: 'POST', body: JSON.stringify({ key, value }) }),
+  listMyPayouts: (filter?: { status?: PayoutStatus }) =>
+    api.get<OrganizerPayout[]>(`/payouts/me${statusQuery(filter?.status)}`, token()),
+
+  getMyPayoutSummary: () =>
+    api.get<PendingSettlementSummary>('/payouts/me/summary', token()),
+
+  getPayoutDetail: (id: string) =>
+    api.get<OrganizerPayout & { bookings: unknown[]; ledger: unknown[] }>(
+      `/payouts/${encodeURIComponent(id)}`,
+      token(),
+    ),
+
+  updatePayoutPhone: (phone: string) =>
+    api.patch('/payouts/me/phone', { phone }, token()),
+
+  listAllPayouts: (filter?: { status?: PayoutStatus }) =>
+    api.get<OrganizerPayout[]>(`/admin/payouts${statusQuery(filter?.status)}`, token()),
+
+  runPayouts: () =>
+    api.post<{ processed: number; skipped: number; failed: number }>(
+      '/admin/payouts/run',
+      {},
+      token(),
+    ),
+
+  retryPayout: (id: string) =>
+    api.post<OrganizerPayout>(
+      `/admin/payouts/${encodeURIComponent(id)}/retry`,
+      {},
+      token(),
+    ),
+
+  getSettings: () => api.get<PlatformSetting[]>('/admin/settings', token()),
+
+  setSetting: (key: string, value: string) =>
+    api.post<PlatformSetting>('/admin/settings', { key, value }, token()),
 };

@@ -1,44 +1,284 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { payoutsApi, OrganizerPayout } from '@/lib/payoutsApi';
+import { useCallback, useEffect, useState } from 'react';
+import { AlertCircle, Loader2, RotateCw } from 'lucide-react';
 import { Button } from '@/components/ui';
+import {
+  payoutsApi,
+  type OrganizerPayout,
+  type PayoutStatus,
+  type PlatformSetting,
+} from '@/lib/payoutsApi';
 import { toast } from '@/lib/toast';
+
+const STATUSES: Array<PayoutStatus | 'ALL'> = [
+  'ALL',
+  'PENDING',
+  'PROCESSING',
+  'COMPLETED',
+  'FAILED',
+  'REVERSED',
+];
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : 'Something went wrong.';
+}
 
 export default function AdminPayoutsPage() {
   const [payouts, setPayouts] = useState<OrganizerPayout[]>([]);
-  const [settings, setSettings] = useState<any[]>([]);
-  const load = () => Promise.all([payoutsApi.listAllPayouts(), payoutsApi.getSettings()])
-    .then(([items, rows]) => { setPayouts(items); setSettings(rows); })
-    .catch((err) => toast.error(err.message));
-  useEffect(() => { void load(); }, []);
+  const [settings, setSettings] = useState<PlatformSetting[]>([]);
+  const [status, setStatus] = useState<PayoutStatus | 'ALL'>('ALL');
+  const [loading, setLoading] = useState(true);
+  const [running, setRunning] = useState(false);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const filter = status === 'ALL' ? undefined : { status };
+      const [items, rows] = await Promise.all([
+        payoutsApi.listAllPayouts(filter),
+        payoutsApi.getSettings(),
+      ]);
+      setPayouts(items);
+      setSettings(rows);
+    } catch (loadError: unknown) {
+      setError(errorMessage(loadError));
+    } finally {
+      setLoading(false);
+    }
+  }, [status]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const run = async () => {
-    if (!window.confirm('Run payouts now?')) return;
-    try { await payoutsApi.runPayouts(); toast.success('Payout run started'); await load(); } catch (err: any) { toast.error(err.message); }
+    if (!window.confirm('Start a payout run for all eligible organizers?')) return;
+    setRunning(true);
+    setError(null);
+    try {
+      const result = await payoutsApi.runPayouts();
+      toast.success(
+        'Payout run finished',
+        `${result.processed} processing · ${result.skipped} skipped · ${result.failed} failed`,
+      );
+      await load();
+    } catch (runError: unknown) {
+      const message = errorMessage(runError);
+      setError(message);
+      toast.error('Payout run failed', message);
+    } finally {
+      setRunning(false);
+    }
   };
-  const retry = async (id: string) => {
-    try { await payoutsApi.retryPayout(id); toast.success('Payout retry submitted'); await load(); } catch (err: any) { toast.error(err.message); }
+
+  const retry = async (payout: OrganizerPayout) => {
+    if (!window.confirm(`Retry the payout of KES ${payout.netKes.toLocaleString()}?`)) return;
+    setRetryingId(payout.id);
+    setError(null);
+    try {
+      await payoutsApi.retryPayout(payout.id);
+      toast.success('Payout retry submitted');
+      await load();
+    } catch (retryError: unknown) {
+      const message = errorMessage(retryError);
+      setError(message);
+      toast.error('Could not retry payout', message);
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
+  const saveSetting = async (
+    event: React.FormEvent<HTMLFormElement>,
+    setting: PlatformSetting,
+  ) => {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    const value = String(formData.get('value') ?? '').trim();
+    if (!value) {
+      setError('Setting value cannot be empty.');
+      return;
+    }
+    setSavingKey(setting.key);
+    setError(null);
+    try {
+      const saved = await payoutsApi.setSetting(setting.key, value);
+      setSettings((current) =>
+        current.map((row) => (row.key === saved.key ? saved : row)),
+      );
+      toast.success('Setting saved');
+    } catch (saveError: unknown) {
+      const message = errorMessage(saveError);
+      setError(message);
+      toast.error('Could not save setting', message);
+    } finally {
+      setSavingKey(null);
+    }
   };
 
   return (
     <div className="space-y-6">
-      <div className="flex justify-between"><h1 className="heading-display text-2xl">Payout Administration</h1><Button variant="primary" onClick={run}>Run payouts now</Button></div>
-      <div className="rounded-2xl border overflow-x-auto">
-        <table className="w-full text-sm"><thead><tr className="border-b"><th className="p-3 text-left">Organizer</th><th>Gross</th><th>Fee</th><th>Net</th><th>Status</th><th>Action</th></tr></thead>
-          <tbody>{payouts.map((p: any) => <tr key={p.id} className="border-b"><td className="p-3">{p.organizer?.businessName || p.organizerId}</td><td>KES {p.grossKes.toLocaleString()}</td><td>KES {p.feeKes.toLocaleString()}</td><td>KES {p.netKes.toLocaleString()}</td><td>{p.status}</td><td>{p.status === 'FAILED' && <Button variant="outline" size="sm" onClick={() => void retry(p.id)}>Retry</Button>}</td></tr>)}</tbody>
-        </table>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="heading-display text-2xl text-slate-900 dark:text-white">
+            Payout administration
+          </h1>
+          <p className="mt-1 text-sm text-slate-500">
+            Review organizer settlements, run eligible payouts and configure the settlement policy.
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="primary"
+          isLoading={running}
+          onClick={() => void run()}
+        >
+          {!running && <RotateCw className="h-4 w-4" />}
+          Run payouts now
+        </Button>
       </div>
-      <div className="rounded-2xl border p-5 space-y-3">
-        <h2 className="font-bold">Platform settings</h2>
-        {settings.map((setting) => (
-          <form key={setting.key} className="flex gap-2" onSubmit={async (e) => { e.preventDefault(); const value = (e.currentTarget.elements.namedItem(setting.key) as HTMLInputElement).value; await payoutsApi.setSetting(setting.key, value); toast.success('Setting saved'); await load(); }}>
-            <label className="w-72 text-sm">{setting.key}</label>
-            <input name={setting.key} defaultValue={setting.value} className="rounded border px-3" />
-            <Button type="submit" variant="outline" size="sm">Save</Button>
-          </form>
-        ))}
-      </div>
+
+      {error && (
+        <div role="alert" className="flex items-start gap-2 rounded-xl border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+          {error}
+        </div>
+      )}
+
+      <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 p-4 dark:border-slate-800">
+          <h2 className="font-bold text-slate-900 dark:text-white">Organizer payouts</h2>
+          <label className="flex items-center gap-2 text-sm">
+            <span className="text-slate-500">Status</span>
+            <select
+              value={status}
+              onChange={(event) =>
+                setStatus(event.target.value as PayoutStatus | 'ALL')
+              }
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-800"
+            >
+              {STATUSES.map((item) => (
+                <option key={item} value={item}>
+                  {item === 'ALL' ? 'All statuses' : item}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        {loading ? (
+          <div className="flex justify-center p-8">
+            <Loader2 className="h-6 w-6 animate-spin text-[#29ABE2]" />
+          </div>
+        ) : payouts.length === 0 ? (
+          <p className="p-8 text-center text-sm text-slate-500">
+            No payouts match this filter.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[900px] text-left text-sm">
+              <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800">
+                <tr>
+                  <th className="p-3">Organizer</th>
+                  <th className="p-3">Period</th>
+                  <th className="p-3">Bookings</th>
+                  <th className="p-3">Gross</th>
+                  <th className="p-3">Fee</th>
+                  <th className="p-3">Net</th>
+                  <th className="p-3">Status / receipt</th>
+                  <th className="p-3">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {payouts.map((payout) => (
+                  <tr
+                    key={payout.id}
+                    className="border-t border-slate-100 dark:border-slate-800"
+                  >
+                    <td className="p-3">
+                      <p className="font-medium text-slate-900 dark:text-white">
+                        {payout.organizer?.businessName || payout.organizerId}
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        {payout.organizer?.payoutPhone || payout.mpesaPhone}
+                      </p>
+                    </td>
+                    <td className="p-3 text-xs">
+                      {new Date(payout.periodStart).toLocaleDateString()} –{' '}
+                      {new Date(payout.periodEnd).toLocaleDateString()}
+                    </td>
+                    <td className="p-3">{payout._count?.bookings ?? '—'}</td>
+                    <td className="p-3">KES {payout.grossKes.toLocaleString()}</td>
+                    <td className="p-3">KES {payout.feeKes.toLocaleString()}</td>
+                    <td className="p-3 font-semibold">KES {payout.netKes.toLocaleString()}</td>
+                    <td className="p-3">
+                      <p>{payout.status}</p>
+                      <p className="text-xs text-slate-500">
+                        {payout.b2cReceipt || payout.failureReason || '—'}
+                      </p>
+                    </td>
+                    <td className="p-3">
+                      {payout.status === 'FAILED' && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          isLoading={retryingId === payout.id}
+                          onClick={() => void retry(payout)}
+                        >
+                          Retry
+                        </Button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <h2 className="font-bold text-slate-900 dark:text-white">Platform settings</h2>
+        <div className="mt-4 space-y-3">
+          {settings.map((setting) => (
+            <form
+              key={setting.key}
+              className="flex flex-wrap items-center gap-3"
+              onSubmit={(event) => void saveSetting(event, setting)}
+            >
+              <label
+                htmlFor={`setting-${setting.key}`}
+                className="w-full text-sm font-medium sm:w-64"
+              >
+                {setting.key}
+              </label>
+              <input
+                id={`setting-${setting.key}`}
+                name="value"
+                defaultValue={setting.value}
+                inputMode="numeric"
+                className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                variant="outline"
+                isLoading={savingKey === setting.key}
+              >
+                Save
+              </Button>
+            </form>
+          ))}
+          {!loading && settings.length === 0 && (
+            <p className="text-sm text-slate-500">No settings are configured.</p>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

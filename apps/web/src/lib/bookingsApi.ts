@@ -91,6 +91,16 @@ export interface BookingEventSummary {
   startsAt: string;
   endsAt: string;
   coverImageUrl?: string | null;
+  organizer?: {
+    businessName: string;
+    paymentMethods?: Array<{
+      methodType: string;
+      shortcode?: string | null;
+      accountNumber?: string | null;
+      phoneNumber?: string | null;
+      displayLabel?: string | null;
+    }>;
+  } | null;
 }
 
 export interface BookingTicketTierSummary {

@@ -10,9 +10,11 @@ import {
   AlertCircle,
   Clock,
   ArrowRight,
+  Wallet,
 } from 'lucide-react';
 import { organizerApi, OrganizerProfile } from '@/lib/organizerApi';
 import { FullPageLoader } from '@/components/ui';
+import { payoutsApi, OrganizerPayout, PendingSettlementSummary } from '@/lib/payoutsApi';
 
 const STATS = [
   { label: 'Total Events', value: '0', icon: Calendar, trend: '+0 this month' },
@@ -24,13 +26,48 @@ const STATS = [
 export default function OrganizerDashboardPage() {
   const [profile, setProfile] = useState<OrganizerProfile | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(true);
+  const [payoutSummary, setPayoutSummary] = useState<PendingSettlementSummary | null>(null);
+  const [lastPayout, setLastPayout] = useState<OrganizerPayout | null>(null);
+  const [payoutError, setPayoutError] = useState<string | null>(null);
 
   useEffect(() => {
+    let active = true;
     organizerApi
       .getProfile()
-      .then(setProfile)
-      .catch(() => {})
-      .finally(() => setLoadingProfile(false));
+      .then((result) => {
+        if (active) setProfile(result);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setPayoutError(
+            error instanceof Error ? error.message : 'Unable to load organizer profile.',
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingProfile(false);
+      });
+
+    Promise.all([
+      payoutsApi.getMyPayoutSummary(),
+      payoutsApi.listMyPayouts({ status: 'COMPLETED' }),
+    ])
+      .then(([summary, completedPayouts]) => {
+        if (!active) return;
+        setPayoutSummary(summary);
+        setLastPayout(completedPayouts[0] ?? null);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setPayoutError(
+            error instanceof Error ? error.message : 'Unable to load payout information.',
+          );
+        }
+      });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   const kycStatus = profile?.kycStatus;
@@ -157,6 +194,48 @@ export default function OrganizerDashboardPage() {
           );
         })}
       </div>
+
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="rounded-xl bg-[#E0F2FE] p-3 text-[#1A8CC4] dark:bg-[#29ABE2]/15 dark:text-[#29ABE2]">
+              <Wallet className="h-5 w-5" />
+            </div>
+            <div>
+              <h3 className="font-bold text-slate-900 dark:text-white">
+                Payouts
+              </h3>
+              <p className="mt-1 text-sm text-slate-500">
+                Pending payout: KES{' '}
+                {(payoutSummary?.unsettledGrossKes ?? 0).toLocaleString()} (
+                {payoutSummary?.unsettledCount ?? 0} bookings)
+              </p>
+              <p className="mt-1 text-sm text-slate-500">
+                {lastPayout
+                  ? `Last payout: KES ${lastPayout.netKes.toLocaleString()} on ${new Date(lastPayout.processedAt ?? lastPayout.createdAt).toLocaleDateString()}${lastPayout.b2cReceipt ? ` · Receipt ${lastPayout.b2cReceipt}` : ''}`
+                  : 'No completed payout yet.'}
+              </p>
+              {!profile?.payoutPhone && (
+                <p className="mt-2 text-sm font-medium text-amber-700 dark:text-amber-300">
+                  Add your M-Pesa payout number to receive settlements.
+                </p>
+              )}
+              {payoutError && (
+                <p role="alert" className="mt-2 text-xs text-red-600">
+                  {payoutError}
+                </p>
+              )}
+            </div>
+          </div>
+          <Link
+            href="/organizer/payouts"
+            className="inline-flex items-center gap-2 rounded-full bg-brand-gradient px-4 py-2 text-sm font-semibold text-white"
+          >
+            {profile?.payoutPhone ? 'Manage payouts' : 'Add payout number'}
+            <ArrowRight className="h-4 w-4" />
+          </Link>
+        </div>
+      </section>
 
       {/* ── 4. Analytics / events — last section ──────────────── */}
       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 text-center">

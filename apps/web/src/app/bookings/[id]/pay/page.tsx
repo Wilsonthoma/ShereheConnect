@@ -3,145 +3,606 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
-import { CheckCircle2, Copy, Loader2, RefreshCw, RotateCcw, AlertCircle } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock3,
+  Copy,
+  ExternalLink,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+} from 'lucide-react';
 import { Button } from '@/components/ui';
 import { AttendeePageShell } from '@/components/layout/AttendeePageShell';
-import { bookingsApi, BookingPaymentInfo, BookingRecord, PaymentEventRecord } from '@/lib/bookingsApi';
+import {
+  bookingsApi,
+  BookingsApiError,
+  type BookingPaymentInfo,
+  type BookingRecord,
+  type PaymentEventRecord,
+  type VerificationAttemptStatus,
+} from '@/lib/bookingsApi';
+import { useLanguage } from '@/lib/i18n/LanguageContext';
 import { toast } from '@/lib/toast';
+
+const POLL_INTERVAL_MS = 3000;
+
+function messageFromError(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
+}
+
+function statusLabel(status: BookingRecord['status']): string {
+  switch (status) {
+    case 'PENDING':
+      return 'Awaiting payment';
+    case 'PENDING_VERIFICATION':
+      return 'Payment received — verifying';
+    case 'PAYMENT_RECEIVED':
+      return 'Payment received';
+    case 'CONFIRMED':
+    case 'CHECKED_IN':
+      return 'Confirmed';
+    case 'EXPIRED':
+      return 'Hold expired';
+    case 'CANCELLED':
+      return 'Cancelled';
+    case 'FAILED':
+      return 'Payment could not be confirmed';
+  }
+}
+
+function remainingHold(expiresAt: string, now: number): string {
+  const seconds = Math.max(
+    0,
+    Math.floor((new Date(expiresAt).getTime() - now) / 1000),
+  );
+  return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(
+    seconds % 60,
+  ).padStart(2, '0')}`;
+}
+
+function getLegacyDestination(booking: BookingRecord) {
+  const method = booking.event.organizer?.paymentMethods?.[0];
+  if (!method) return null;
+
+  const type = method.methodType.toUpperCase();
+  if (type.includes('TILL')) {
+    return {
+      label: method.displayLabel || 'M-Pesa Till number',
+      number: method.shortcode || method.accountNumber || '',
+      account: null,
+      instruction:
+        'Use Lipa na M-Pesa → Buy Goods and Services, then enter the Till number and exact amount.',
+    };
+  }
+  if (
+    type.includes('PHONE') ||
+    type.includes('POCHI') ||
+    type.includes('SEND')
+  ) {
+    return {
+      label: method.displayLabel || 'M-Pesa phone number',
+      number: method.phoneNumber || method.shortcode || '',
+      account: null,
+      instruction:
+        'Send the exact amount to this M-Pesa number. Check the recipient name before confirming.',
+    };
+  }
+  return {
+    label: method.displayLabel || 'M-Pesa Paybill',
+    number: method.shortcode || '',
+    account: method.accountNumber || booking.bookingReference,
+    instruction:
+      'Use Lipa na M-Pesa → Pay Bill, then enter the Paybill, account number and exact amount.',
+  };
+}
 
 export default function BookingPaymentPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
+  const { language } = useLanguage();
   const bookingId = params?.id ?? '';
+  const locale = language === 'sw' ? 'sw-KE' : 'en-KE';
+
   const [booking, setBooking] = useState<BookingRecord | null>(null);
   const [paymentInfo, setPaymentInfo] = useState<BookingPaymentInfo | null>(null);
   const [events, setEvents] = useState<PaymentEventRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [verifyingLegacy, setVerifyingLegacy] = useState(false);
   const [smsText, setSmsText] = useState('');
+  const [attemptId, setAttemptId] = useState<string | null>(null);
+  const [verificationStatus, setVerificationStatus] =
+    useState<VerificationAttemptStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState(Date.now());
+  const currentBookingId = booking?.id;
 
   const load = useCallback(async () => {
     if (!bookingId) return;
-    const [latest, centralInfo, paymentEvents] = await Promise.all([
+    const [latest, info, history] = await Promise.all([
       bookingsApi.getBookingById(bookingId),
       bookingsApi.getBookingPaymentInfo(bookingId),
       bookingsApi.getPaymentEvents(bookingId),
     ]);
     setBooking(latest);
-    setPaymentInfo(centralInfo);
-    setEvents(paymentEvents);
-  }, [bookingId]);
-
-  useEffect(() => {
-    setLoading(true);
-    load().catch((err) => setError(err?.message || 'Unable to load booking')).finally(() => setLoading(false));
-  }, [load]);
-
-  const refreshStatus = useCallback(async (manual = false) => {
-    if (!bookingId) return;
-    if (manual) setRefreshing(true);
-    try {
-      const latest = await bookingsApi.refreshBookingStatus(bookingId);
-      setBooking(latest);
-      if (latest.status === 'CONFIRMED' || latest.status === 'CHECKED_IN') {
-        toast.success('Payment confirmed');
-        router.replace(`/tickets?bookingId=${encodeURIComponent(bookingId)}`);
-      }
-    } catch (err: any) {
-      if (err?.status === 401) router.replace('/login');
-      else setError(err?.message || 'Unable to refresh status');
-    } finally {
-      if (manual) setRefreshing(false);
+    setPaymentInfo(info);
+    setEvents(history);
+    if (latest.status === 'CONFIRMED' || latest.status === 'CHECKED_IN') {
+      router.replace(`/tickets?bookingId=${encodeURIComponent(bookingId)}`);
     }
   }, [bookingId, router]);
 
   useEffect(() => {
-    if (!booking || booking.status === 'CONFIRMED' || booking.status === 'CANCELLED' || booking.status === 'EXPIRED') return;
-    const interval = window.setInterval(() => void refreshStatus(false), 3000);
+    let active = true;
+    setLoading(true);
+    load()
+      .catch((loadError: unknown) => {
+        if (!active) return;
+        if (
+          loadError instanceof BookingsApiError &&
+          loadError.status === 401
+        ) {
+          router.replace('/login');
+          return;
+        }
+        setError(messageFromError(loadError, 'Unable to load this booking.'));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [load, router]);
+
+  const refreshStatus = useCallback(
+    async (manual = false) => {
+      if (!bookingId) return;
+      if (manual) setRefreshing(true);
+      try {
+        const latest = await bookingsApi.refreshBookingStatus(bookingId);
+        setBooking(latest);
+        if (manual) {
+          const history = await bookingsApi.getPaymentEvents(bookingId);
+          setEvents(history);
+        }
+        if (latest.status === 'CONFIRMED' || latest.status === 'CHECKED_IN') {
+          toast.success('Payment confirmed', 'Your tickets are ready.');
+          router.replace(`/tickets?bookingId=${encodeURIComponent(bookingId)}`);
+        }
+      } catch (refreshError: unknown) {
+        if (
+          refreshError instanceof BookingsApiError &&
+          refreshError.status === 401
+        ) {
+          router.replace('/login');
+        } else {
+          setError(
+            messageFromError(refreshError, 'Unable to refresh payment status.'),
+          );
+        }
+      } finally {
+        if (manual) setRefreshing(false);
+      }
+    },
+    [bookingId, router],
+  );
+
+  useEffect(() => {
+    if (
+      !booking ||
+      ['CONFIRMED', 'CHECKED_IN', 'CANCELLED', 'EXPIRED'].includes(
+        booking.status,
+      )
+    ) {
+      return;
+    }
+    const interval = window.setInterval(
+      () => void refreshStatus(),
+      POLL_INTERVAL_MS,
+    );
     return () => window.clearInterval(interval);
-  }, [booking, refreshStatus]);
+  }, [booking?.status, refreshStatus]);
 
-  const copy = async (value: string) => {
-    await navigator.clipboard.writeText(value).catch(() => undefined);
-    toast.info('Copied');
-  };
+  useEffect(() => {
+    if (!booking || booking.status !== 'PENDING') return;
+    const interval = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(interval);
+  }, [booking?.status]);
 
-  const verifyLegacy = async (event: React.FormEvent) => {
+  useEffect(() => {
+    if (!currentBookingId || !attemptId) return;
+    let active = true;
+    const pollAttempt = async () => {
+      try {
+        const result = await bookingsApi.getVerificationAttempt(
+          currentBookingId,
+          attemptId,
+        );
+        if (!active) return;
+        setVerificationStatus(result.status);
+        if (result.status === 'CONFIRMED') {
+          setAttemptId(null);
+          toast.success('Payment confirmed', 'Your tickets are ready.');
+          router.replace(
+            result.redirectTo ||
+              `/tickets?bookingId=${encodeURIComponent(currentBookingId)}`,
+          );
+        } else if (
+          result.status === 'TIMED_OUT' ||
+          result.status === 'REJECTED'
+        ) {
+          setAttemptId(null);
+          if (result.message) setError(result.message);
+        }
+      } catch (pollError: unknown) {
+        if (!active) return;
+        if (pollError instanceof BookingsApiError && pollError.status === 401) {
+          router.replace('/login');
+        } else {
+          setError(
+            messageFromError(pollError, 'Could not check the submitted SMS.'),
+          );
+          setAttemptId(null);
+        }
+      }
+    };
+    void pollAttempt();
+    const interval = window.setInterval(
+      () => void pollAttempt(),
+      POLL_INTERVAL_MS,
+    );
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [attemptId, currentBookingId, router]);
+
+  const copy = useCallback(
+    async (label: string, value: string) => {
+      try {
+        await navigator.clipboard.writeText(value);
+        toast.info(`${label} copied`);
+      } catch {
+        toast.error('Copy failed', 'Please select and copy the value manually.');
+      }
+    },
+    [],
+  );
+
+  const verifyLegacy = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!smsText.trim()) return;
+    setError(null);
+    setVerifyingLegacy(true);
+    setVerificationStatus(null);
     try {
-      await bookingsApi.verifyMpesaSms(bookingId, smsText);
-      await refreshStatus(true);
-      toast.success('Payment submitted');
-    } catch (err: any) {
-      setError(err?.message || 'SMS verification failed');
+      const result = await bookingsApi.verifyMpesaSms(bookingId, smsText);
+      setVerificationStatus(result.status);
+      if (result.status === 'CONFIRMED') {
+        toast.success('Payment confirmed', 'Your tickets are ready.');
+        router.replace(
+          result.redirectTo ||
+            `/tickets?bookingId=${encodeURIComponent(bookingId)}`,
+        );
+      } else if (result.status === 'PENDING') {
+        setAttemptId(result.attemptId);
+      } else {
+        setError(result.message);
+      }
+    } catch (verifyError: unknown) {
+      if (
+        verifyError instanceof BookingsApiError &&
+        verifyError.status === 401
+      ) {
+        router.replace('/login');
+      } else {
+        setError(messageFromError(verifyError, 'SMS verification failed.'));
+      }
+    } finally {
+      setVerifyingLegacy(false);
     }
   };
 
-  if (loading) return <AttendeePageShell><div className="p-10 text-center"><Loader2 className="w-8 h-8 animate-spin mx-auto" /></div></AttendeePageShell>;
-  if (error && !booking) return <AttendeePageShell><div className="p-6 text-red-600">{error}</div></AttendeePageShell>;
-  if (!booking) return null;
+  if (loading) {
+    return (
+      <AttendeePageShell>
+        <div className="mx-auto max-w-3xl p-10 text-center">
+          <Loader2 className="mx-auto h-8 w-8 animate-spin text-[#29ABE2]" />
+          <p className="mt-3 text-sm text-slate-500">Loading payment details…</p>
+        </div>
+      </AttendeePageShell>
+    );
+  }
+
+  if (!booking) {
+    return (
+      <AttendeePageShell>
+        <div className="mx-auto max-w-3xl rounded-2xl border bg-white p-6 text-red-700 dark:bg-slate-900 dark:text-red-300">
+          {error || 'Booking could not be found.'}
+        </div>
+      </AttendeePageShell>
+    );
+  }
 
   const isLegacy = booking.event.paymentMode === 'LEGACY_ORGANIZER_TILL';
-  const expired = booking.status === 'EXPIRED' || booking.status === 'CANCELLED';
+  const isTerminal =
+    booking.status === 'EXPIRED' || booking.status === 'CANCELLED';
+  const destination = isLegacy ? getLegacyDestination(booking) : null;
+  const showHoldCountdown =
+    booking.status === 'PENDING' &&
+    new Date(booking.expiresAt).getTime() > now;
+  const amount = new Intl.NumberFormat(locale).format(booking.totalAmountKes);
+  const backHref = `/events/${booking.event.slug}`;
 
   return (
     <AttendeePageShell>
-      <div className="max-w-3xl mx-auto space-y-6 py-6">
-        <Link href={`/events/${booking.eventId}`} className="text-sm text-coddy-blue">Back to event</Link>
-        <div className="bg-white dark:bg-[#3A3A3A] rounded-2xl border p-5">
-          <h1 className="text-xl font-bold">{booking.event.title}</h1>
-          <p className="text-sm text-slate-500">{booking.ticketTier.name} × {booking.quantity}</p>
-          <p className="mt-3 text-2xl font-bold">KES {booking.totalAmountKes.toLocaleString()}</p>
-        </div>
+      <div className="mx-auto max-w-3xl space-y-5 py-6">
+        <Link
+          href={backHref}
+          className="inline-flex items-center gap-1 text-sm font-medium text-[#1A8CC4] hover:underline"
+        >
+          <ExternalLink className="h-4 w-4" />
+          Back to event
+        </Link>
 
-        {expired ? (
-          <div className="bg-white dark:bg-[#3A3A3A] rounded-2xl border p-5">
-            <AlertCircle className="w-6 h-6 text-red-500" />
-            <h2 className="font-bold mt-2">Hold expired or booking cancelled</h2>
-            <Link href={`/events/${booking.eventId}`}><Button variant="primary" className="mt-4"><RotateCcw className="w-4 h-4 mr-2" />Reserve Again</Button></Link>
-          </div>
-        ) : isLegacy ? (
-          <form onSubmit={verifyLegacy} className="bg-white dark:bg-[#3A3A3A] rounded-2xl border p-5 space-y-4">
-            <h2 className="font-bold">Legacy M-Pesa verification</h2>
-            <textarea value={smsText} onChange={(e) => setSmsText(e.target.value)} rows={4} className="w-full border rounded-xl p-3" placeholder="Paste your M-Pesa confirmation SMS" />
-            {error && <p className="text-sm text-red-600">{error}</p>}
-            <Button type="submit" variant="primary" disabled={!smsText.trim()} className="w-full">Verify Payment</Button>
-          </form>
-        ) : paymentInfo ? (
-          <div className="bg-white dark:bg-[#3A3A3A] rounded-2xl border p-5 space-y-5">
-            <h2 className="font-bold text-lg">Pay via M-Pesa</h2>
-            {[
-              ['Paybill', paymentInfo.paybill],
-              ['Account number', paymentInfo.accountNumber],
-              ['Amount', `KES ${paymentInfo.amountKes.toLocaleString()}`],
-            ].map(([label, value]) => (
-              <div key={label} className="flex items-center justify-between rounded-xl bg-slate-50 dark:bg-slate-800 p-3">
-                <div><p className="text-xs text-slate-500">{label}</p><p className="font-bold">{value}</p></div>
-                <Button type="button" variant="outline" size="sm" onClick={() => void copy(value)}><Copy className="w-4 h-4 mr-1" />Copy</Button>
-              </div>
-            ))}
-            <ol className="list-decimal pl-5 space-y-2 text-sm">
-              {paymentInfo.instructions.map((step) => <li key={step}>{step}</li>)}
-            </ol>
-            <div className="rounded-xl border p-4 flex items-center justify-between">
-              <div>
-                <p className="font-semibold">{booking.status === 'CONFIRMED' ? 'Payment confirmed' : 'Waiting for your payment...'}</p>
-                <p className="text-sm text-slate-500">Status: {booking.status}</p>
-              </div>
-              {booking.status === 'CONFIRMED' ? <CheckCircle2 className="text-emerald-500" /> : <Loader2 className="animate-spin" />}
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-[#3A3A3A]">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Booking {booking.bookingReference}
+              </p>
+              <h1 className="mt-1 text-xl font-bold text-slate-900 dark:text-white">
+                {booking.event.title}
+              </h1>
+              <p className="mt-1 text-sm text-slate-500 dark:text-slate-300">
+                {booking.ticketTier.name} · {booking.quantity}{' '}
+                {booking.quantity === 1 ? 'ticket' : 'tickets'}
+              </p>
             </div>
-            <Button type="button" variant="outline" isLoading={refreshing} onClick={() => void refreshStatus(true)} className="w-full">
-              {!refreshing && <RefreshCw className="w-4 h-4 mr-2" />}I already paid, check now
-            </Button>
+            <p className="text-xl font-bold text-slate-900 dark:text-white">
+              KES {amount}
+            </p>
           </div>
-        ) : null}
+        </section>
+
+        {isTerminal ? (
+          <section className="rounded-2xl border border-amber-300 bg-amber-50 p-5 dark:border-amber-900 dark:bg-amber-950/30">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+              <div>
+                <h2 className="font-bold text-slate-900 dark:text-white">
+                  {booking.status === 'EXPIRED'
+                    ? 'Your reservation hold expired'
+                    : 'This booking was cancelled'}
+                </h2>
+                <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
+                  Reserve again to get a new payment reference.
+                </p>
+                <Link href={backHref}>
+                  <Button variant="primary" className="mt-4">
+                    <RotateCcw className="h-4 w-4" />
+                    Reserve Again
+                  </Button>
+                </Link>
+              </div>
+            </div>
+          </section>
+        ) : isLegacy ? (
+          <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-[#3A3A3A]">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+                Pay the event organizer
+              </h2>
+              <p className="mt-1 text-sm text-slate-500 dark:text-slate-300">
+                This event uses its legacy payment method. Paste the M-Pesa
+                confirmation SMS after paying.
+              </p>
+            </div>
+            {destination ? (
+              <div className="space-y-3 rounded-xl bg-slate-50 p-4 dark:bg-slate-800">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs text-slate-500">{destination.label}</p>
+                    <p className="font-bold text-slate-900 dark:text-white">
+                      {destination.number || 'Contact the organizer'}
+                    </p>
+                  </div>
+                  {destination.number && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        void copy(destination.label, destination.number)
+                      }
+                    >
+                      <Copy className="h-4 w-4" />
+                      Copy
+                    </Button>
+                  )}
+                </div>
+                {destination.account && (
+                  <div>
+                    <p className="text-xs text-slate-500">Account number</p>
+                    <p className="font-semibold">{destination.account}</p>
+                  </div>
+                )}
+                <p className="text-sm text-slate-600 dark:text-slate-300">
+                  {destination.instruction}
+                </p>
+              </div>
+            ) : (
+              <p className="rounded-xl bg-amber-50 p-4 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                No active payment method is listed for this event. Contact the
+                organizer before paying.
+              </p>
+            )}
+
+            <form onSubmit={verifyLegacy} className="space-y-3">
+              <label
+                htmlFor="mpesa-confirmation"
+                className="block text-sm font-semibold text-slate-800 dark:text-slate-100"
+              >
+                M-Pesa confirmation SMS
+              </label>
+              <textarea
+                id="mpesa-confirmation"
+                rows={4}
+                value={smsText}
+                onChange={(event) => setSmsText(event.target.value)}
+                disabled={verifyingLegacy || Boolean(attemptId)}
+                placeholder="Paste the full M-Pesa confirmation message"
+                className="w-full resize-y rounded-xl border border-slate-300 bg-white p-3 text-sm dark:border-slate-600 dark:bg-slate-900"
+              />
+              {verificationStatus === 'PENDING' && (
+                <p className="flex items-center gap-2 text-sm text-amber-700 dark:text-amber-300">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Checking the M-Pesa ledger. This can take up to a minute.
+                </p>
+              )}
+              {verificationStatus === 'TIMED_OUT' && (
+                <p className="text-sm text-amber-700 dark:text-amber-300">
+                  No matching payment was found yet. You can paste the SMS and
+                  try again.
+                </p>
+              )}
+              {error && (
+                <p role="alert" className="text-sm text-red-600 dark:text-red-400">
+                  {error}
+                </p>
+              )}
+              <Button
+                type="submit"
+                variant="primary"
+                isLoading={verifyingLegacy}
+                disabled={!smsText.trim() || Boolean(attemptId)}
+                className="w-full"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                Verify M-Pesa payment
+              </Button>
+            </form>
+          </section>
+        ) : (
+          <section className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-[#3A3A3A]">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+                Pay ShereheConnect via M-Pesa
+              </h2>
+              <p className="mt-1 text-sm text-slate-500 dark:text-slate-300">
+                Use the central Paybill below. Your booking is confirmed
+                automatically when Safaricom reports the payment.
+              </p>
+            </div>
+            {paymentInfo ? (
+              <>
+                <div className="space-y-3">
+                  {[
+                    ['Paybill', paymentInfo.paybill],
+                    ['Account number', paymentInfo.accountNumber],
+                    ['Amount', `KES ${new Intl.NumberFormat(locale).format(paymentInfo.amountKes)}`],
+                  ].map(([label, value]) => (
+                    <div
+                      key={label}
+                      className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 p-3 dark:bg-slate-800"
+                    >
+                      <div>
+                        <p className="text-xs text-slate-500">{label}</p>
+                        <p className="font-bold text-slate-900 dark:text-white">
+                          {value}
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void copy(label, value)}
+                      >
+                        <Copy className="h-4 w-4" />
+                        Copy
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+                <ol className="list-decimal space-y-2 pl-5 text-sm text-slate-700 dark:text-slate-200">
+                  {paymentInfo.instructions.map((step, index) => (
+                    <li key={`${index}-${step}`}>{step}</li>
+                  ))}
+                </ol>
+              </>
+            ) : (
+              <p role="alert" className="text-sm text-red-600">
+                {error || 'Payment instructions are currently unavailable.'}
+              </p>
+            )}
+
+            <div
+              aria-live="polite"
+              className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 p-4 dark:border-slate-700"
+            >
+              <div>
+                <p className="font-semibold text-slate-900 dark:text-white">
+                  {statusLabel(booking.status)}
+                </p>
+                <p className="mt-1 text-sm text-slate-500">
+                  {showHoldCountdown
+                    ? `Reservation held for ${remainingHold(booking.expiresAt, now)}`
+                    : booking.status === 'PENDING'
+                      ? 'The reservation hold is being checked.'
+                      : `Booking status: ${booking.status}`}
+                </p>
+              </div>
+              {booking.status === 'CONFIRMED' ? (
+                <CheckCircle2 className="h-6 w-6 text-emerald-500" />
+              ) : (
+                <Loader2 className="h-5 w-5 animate-spin text-[#29ABE2]" />
+              )}
+            </div>
+            {error && (
+              <p role="alert" className="text-sm text-red-600 dark:text-red-400">
+                {error}
+              </p>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              isLoading={refreshing}
+              onClick={() => void refreshStatus(true)}
+              className="w-full"
+            >
+              {!refreshing && <RefreshCw className="h-4 w-4" />}
+              I already paid, check now
+            </Button>
+          </section>
+        )}
 
         {events.length > 0 && (
-          <div className="bg-white dark:bg-[#3A3A3A] rounded-2xl border p-5">
-            <h2 className="font-bold mb-3">Payment timeline</h2>
-            <div className="space-y-2">{events.map((item) => <p key={item.id} className="text-sm text-slate-600 dark:text-slate-300">{item.eventType} — {item.source} · {new Date(item.createdAt).toLocaleString()}</p>)}</div>
-          </div>
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-[#3A3A3A]">
+            <h2 className="font-bold text-slate-900 dark:text-white">
+              Payment timeline
+            </h2>
+            <ol className="mt-4 space-y-3">
+              {events.map((item) => (
+                <li key={item.id} className="flex gap-3 text-sm">
+                  <Clock3 className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+                  <div>
+                    <p className="font-medium text-slate-800 dark:text-slate-100">
+                      {item.eventType.replaceAll('_', ' ').toLowerCase()}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {new Date(item.createdAt).toLocaleString(locale)} ·{' '}
+                      {item.source}
+                      {item.receiptCode ? ` · ${item.receiptCode}` : ''}
+                    </p>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </section>
         )}
       </div>
     </AttendeePageShell>

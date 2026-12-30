@@ -207,7 +207,10 @@ export class PayoutService {
   async listAllForAdmin(filter: PayoutFilterDto = {}) {
     return this.prisma.organizerPayout.findMany({
       where: filter.status ? { status: filter.status } : undefined,
-      include: { organizer: { select: { id: true, businessName: true, payoutPhone: true } } },
+      include: {
+        organizer: { select: { id: true, businessName: true, payoutPhone: true } },
+        _count: { select: { bookings: true } },
+      },
       orderBy: { createdAt: 'desc' },
       skip: filter.skip ?? 0,
       take: filter.take ?? 50,

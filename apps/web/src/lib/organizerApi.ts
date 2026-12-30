@@ -54,6 +54,8 @@ export interface OrganizerProfile {
   averageRating: string | number;
   completedEvents: number;
   disputeCount: number;
+  payoutPhone?: string | null;
+  payoutMethod?: string | null;
   createdAt: string;
   updatedAt: string;
   submitted: boolean;
