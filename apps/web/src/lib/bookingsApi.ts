@@ -12,11 +12,28 @@ export type BookingStatus =
 
 export type TicketStatus = 'ISSUED' | 'CHECKED_IN' | 'SCANNED' | 'REVOKED';
 
-export type MpesaVerificationStatus = 'CONFIRMED' | 'PENDING_VERIFICATION';
+export type VerificationAttemptStatus =
+  | 'PENDING'
+  | 'CONFIRMED'
+  | 'TIMED_OUT'
+  | 'REJECTED';
 
-export interface VerifyMpesaSmsResponse {
-  status: MpesaVerificationStatus;
+/**
+ * Response from POST /bookings/:id/verify-sms and
+ * GET /bookings/:id/verify-payment/:attemptId.
+ *
+ * - PENDING     → 60s window started; poll `pollUrl`
+ * - CONFIRMED   → payment matched, tickets issued, redirect
+ * - TIMED_OUT   → 60s elapsed, no ledger match (retryable)
+ * - REJECTED    → SMS rejected (wrong destination/amount/etc.)
+ */
+export interface VerificationAttemptResponse {
+  attemptId: string;
+  status: VerificationAttemptStatus;
+  expiresAt: string;
   message: string;
+  pollUrl?: string;
+  retryable?: boolean;
   redirectTo?: string;
   receiptCode?: string;
   mismatchReason?: string | null;
@@ -66,6 +83,7 @@ export interface CheckInTicketPayload {
 export interface BookingEventSummary {
   id: string;
   title: string;
+  paymentMode?: 'CENTRAL' | 'LEGACY_ORGANIZER_TILL';
   slug: string;
   venueName: string;
   address?: string | null;
@@ -104,6 +122,14 @@ export interface BookingPaymentSummary {
   status: string;
   mpesaReceipt?: string | null;
   createdAt: string;
+}
+
+export interface BookingPaymentInfo {
+  paybill: string;
+  accountNumber: string;
+  amountKes: number;
+  displayName: string;
+  instructions: string[];
 }
 
 export interface BookingAttendeeSummary {
@@ -176,11 +202,8 @@ export interface CheckInTicketResponse {
 }
 
 /**
- * Payment event log entry — Fix 8.
+ * Payment event log entry.
  * Returned by GET /bookings/:id/events.
- * One row per state transition: BOOKING_CREATED, SMS_PARSED,
- * DESTINATION_MISMATCH, CLAIM_PENDING_REVIEW, LEDGER_MATCHED,
- * BOOKING_CONFIRMED, BOOKING_CANCELLED, BOOKING_EXPIRED, etc.
  */
 export interface PaymentEventRecord {
   id: string;
@@ -227,8 +250,6 @@ async function request<T>(
     credentials: 'include',
   });
 
-  // Never retry auth endpoints through the refresh path — that's what
-  // multiplies login/refresh calls and trips the /auth/login throttle.
   const isAuthEndpoint = path.startsWith('/auth/');
 
   if (response.status === 401 && retryOn401 && !isAuthEndpoint) {
@@ -299,6 +320,10 @@ export const bookingsApi = {
     return request<BookingRecord>(`/bookings/${encodeURIComponent(id)}`);
   },
 
+  getBookingPaymentInfo(id: string): Promise<BookingPaymentInfo> {
+    return request<BookingPaymentInfo>(`/bookings/${encodeURIComponent(id)}/payment-info`);
+  },
+
   refreshBookingStatus(id: string): Promise<BookingRecord> {
     return request<BookingRecord>(
       `/bookings/${encodeURIComponent(id)}?sync=1`,
@@ -339,11 +364,23 @@ export const bookingsApi = {
     });
   },
 
+  /**
+   * Submit the M-Pesa SMS for verification.
+   *
+   * Returns immediately:
+   *   - CONFIRMED  → payment matched, tickets issued, `redirectTo` set
+   *   - PENDING    → 60s window started, poll `pollUrl`
+   *   - TIMED_OUT  → window elapsed, retryable
+   *   - REJECTED   → SMS rejected (specific message in `message`)
+   *
+   * Validation errors (wrong destination, short amount, receipt already
+   * claimed) throw BookingsApiError with 400/409 and a specific message.
+   */
   verifyMpesaSms(
     bookingId: string,
     smsText: string,
-  ): Promise<VerifyMpesaSmsResponse> {
-    return request<VerifyMpesaSmsResponse>(
+  ): Promise<VerificationAttemptResponse> {
+    return request<VerificationAttemptResponse>(
       `/bookings/${encodeURIComponent(bookingId)}/verify-sms`,
       {
         method: 'POST',
@@ -353,9 +390,19 @@ export const bookingsApi = {
   },
 
   /**
-   * Fix 8 — chronological payment event log for a booking.
-   * Returns an array of PaymentEventRecord rows in ascending createdAt order.
+   * Poll a verification attempt started by `verifyMpesaSms`.
+   * Frontend polls this every ~3s for up to 60s.
    */
+  getVerificationAttempt(
+    bookingId: string,
+    attemptId: string,
+  ): Promise<VerificationAttemptResponse> {
+    return request<VerificationAttemptResponse>(
+      `/bookings/${encodeURIComponent(bookingId)}/verify-payment/${encodeURIComponent(attemptId)}`,
+      { cache: 'no-store' },
+    );
+  },
+
   getPaymentEvents(bookingId: string): Promise<PaymentEventRecord[]> {
     return request<PaymentEventRecord[]>(
       `/bookings/${encodeURIComponent(bookingId)}/events`,

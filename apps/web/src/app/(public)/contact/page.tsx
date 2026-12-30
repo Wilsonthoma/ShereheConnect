@@ -18,12 +18,19 @@ export default function ContactPage() {
     setSubmitted(true);
   };
 
+  const handleReset = () => {
+    setName('');
+    setEmail('');
+    setMessage('');
+    setSubmitted(false);
+  };
+
   return (
     <section className="min-h-[calc(100dvh-4rem)] md:min-h-[calc(100dvh-70px)] bg-slate-50 dark:bg-[#2B2B2B] text-slate-900 dark:text-white transition-colors duration-300 py-12 md:py-16">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="max-w-3xl mb-10">
           <h1 className="heading-display text-3xl sm:text-4xl lg:text-5xl text-brand-gradient leading-[1.12] tracking-tight mb-3">
-            {t('nav.contact')}
+            {t('nav.contactUs')}
           </h1>
           <p className="text-base md:text-lg text-slate-600 dark:text-slate-300">
             {t('contact.subtitle')}
@@ -36,9 +43,14 @@ export default function ContactPage() {
         >
           <CardBody>
             {submitted ? (
-              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-5 text-emerald-700 dark:text-emerald-300">
-                <p className="font-semibold">{t('contact.sentTitle')}</p>
-                <p className="text-sm mt-1">{t('contact.sentDesc')}</p>
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-5 text-emerald-700 dark:text-emerald-300 space-y-4">
+                <div>
+                  <p className="font-semibold">{t('contact.sentTitle')}</p>
+                  <p className="text-sm mt-1">{t('contact.sentBody')}</p>
+                </div>
+                <Button type="button" variant="secondary" size="sm" onClick={handleReset}>
+                  {t('contact.sendAnother')}
+                </Button>
               </div>
             ) : (
               <form onSubmit={handleSubmit} className="space-y-5">

@@ -7,6 +7,7 @@ import { PaymentsReconciliationController } from './payments-reconciliation.cont
 import { DarajaService } from './daraja.service';
 import { SubscriptionsPaymentService } from './subscriptions-payment.service';
 import { C2bTicketPaymentService } from './c2b-ticket-payment.service';
+import { C2bInboundService } from './c2b-inbound.service';
 
 @Module({
   imports: [PrismaModule, NotificationsModule, BookingsModule],
@@ -15,7 +16,8 @@ import { C2bTicketPaymentService } from './c2b-ticket-payment.service';
     DarajaService,
     SubscriptionsPaymentService,
     C2bTicketPaymentService,
+    C2bInboundService,
   ],
-  exports: [SubscriptionsPaymentService, C2bTicketPaymentService],
+  exports: [SubscriptionsPaymentService, C2bTicketPaymentService, C2bInboundService, DarajaService],
 })
 export class PaymentsModule {}

@@ -28,10 +28,13 @@ import { CheckInTicketDto } from './dto/check-in-ticket.dto';
 
 const HOLD_MINUTES = 5;
 const EXPIRY_SWEEP_COOLDOWN_MS = 5000;
+const VERIFICATION_WINDOW_MS = 60_000;
+const VERIFICATION_POLL_INTERVAL_MS = 3000;
 
 const BOOKING_EVENT_SUMMARY_SELECT = {
   id: true,
   title: true,
+  paymentMode: true,
   slug: true,
   venueName: true,
   county: true,
@@ -107,6 +110,25 @@ type PaymentEventSource =
   | 'STK_CALLBACK'
   | 'MANUAL'
   | 'SYSTEM';
+
+type VerificationAttemptStatus =
+  | 'PENDING'
+  | 'CONFIRMED'
+  | 'TIMED_OUT'
+  | 'REJECTED';
+
+type VerificationAttemptResult = {
+  attemptId: string;
+  status: VerificationAttemptStatus;
+  expiresAt: Date;
+  message: string;
+  pollUrl?: string;
+  retryable?: boolean;
+  redirectTo?: string;
+  booking?: unknown;
+};
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 @Injectable()
 export class BookingsService {
@@ -353,10 +375,6 @@ export class BookingsService {
     });
   }
 
-  /**
-   * Fix 5 — lock the tier row before mutating reserved seats so
-   * concurrent sweeps / verifies / cancels serialize cleanly.
-   */
   private async releaseReservation(
     tx: Prisma.TransactionClient,
     ticketTierId: string,
@@ -375,9 +393,6 @@ export class BookingsService {
     `;
   }
 
-  /**
-   * Fix 5 — same lock before moving reserved → sold.
-   */
   private async confirmReservationToSold(
     tx: Prisma.TransactionClient,
     ticketTierId: string,
@@ -831,10 +846,24 @@ export class BookingsService {
     return booking;
   }
 
-  /**
-   * Fix 5 — use updateMany with a status filter so two concurrent cancels
-   * cannot both release the reservation. Second caller gets a 409.
-   */
+  async getBookingPaymentInfo(bookingId: string, userId: string, userRole?: string) {
+    const booking = await this.getBookingById(bookingId, userId, userRole);
+    return {
+      paybill: process.env.MPESA_SHORTCODE || '',
+      accountNumber: booking.bookingReference,
+      amountKes: booking.totalAmountKes,
+      displayName: 'ShereheConnect',
+      instructions: [
+        'Dial *334# or open the M-Pesa app.',
+        'Select Lipa na M-Pesa -> Pay Bill.',
+        `Enter Paybill ${process.env.MPESA_SHORTCODE || ''}.`,
+        `Enter Account Number ${booking.bookingReference}.`,
+        `Enter the exact amount KES ${booking.totalAmountKes}.`,
+        'Enter your M-Pesa PIN and confirm.',
+      ],
+    };
+  }
+
   async cancelBooking(bookingId: string, userId: string, dto?: CancelBookingDto) {
     await this.expireSingleBookingIfDue(bookingId);
 
@@ -908,16 +937,37 @@ export class BookingsService {
   }
 
   /**
-   * Fix 1 — catch P2002 and translate to ConflictException
-   * Fix 2 — expireSingleBookingIfDue at the top, matching getBookingById / cancelBooking
-   * Fix 3 — idempotency check before writing claims
-   * Fix 8 — payment events logged at each transition
+   * Verify an M-Pesa SMS. Flow:
+   *  1. Instant validation (parse, destination, amount, receipt conflict)
+   *     → throws specific, retryable 400/409.
+   *  2. Fast path — ledger row already exists → confirm synchronously
+   *     and issue tickets immediately.
+   *  3. Slow path — create PaymentVerificationAttempt with 60s expiresAt,
+   *     return PENDING with pollUrl. Booking moves to PENDING_VERIFICATION.
+   *  4. Background window polls ledger for 60s.
+   *     - match → CONFIRMED (tickets issued)
+   *     - 60s elapsed → TIMED_OUT (retryable; booking stays alive)
+   *
+   * IMPORTANT: EXPIRED and FAILED bookings can also be re-verified.
+   *   The hold may have lapsed (EXPIRED) or a prior attempt may have hard-failed
+   *   (FAILED), but the user might still have a valid M-Pesa receipt. The
+   *   confirm path accepts EXPIRED/FAILED and re-issues tickets when the
+   *   ledger matches. Only CANCELLED is terminal.
    */
-  async verifyPaymentBySms(bookingId: string, userId: string, smsText: string) {
-    // Fix 2 — honor the 5-minute hold uniformly.
+  async verifyPaymentBySms(
+    bookingId: string,
+    userId: string,
+    smsText: string,
+  ): Promise<VerificationAttemptResult> {
+    if (process.env.ALLOW_LEGACY_SMS_VERIFY !== 'true') {
+      throw new BadRequestException(
+        'Manual SMS verification is disabled. Payments are confirmed automatically via M-Pesa. Please retry your payment.',
+      );
+    }
     await this.expireSingleBookingIfDue(bookingId);
 
     const parsed = this.parseMpesaSms(smsText);
+
     if (!parsed.receiptCode) {
       await this.logPaymentEvent(this.prisma, {
         bookingId,
@@ -926,7 +976,9 @@ export class BookingsService {
         source: 'SMS',
         reason: 'No receipt code extracted',
       });
-      throw new BadRequestException('Could not extract an M-Pesa receipt code from SMS.');
+      throw new BadRequestException(
+        'Could not extract an M-Pesa receipt code. Paste the full M-Pesa confirmation SMS and try again.',
+      );
     }
 
     const receiptCode = parsed.receiptCode;
@@ -937,6 +989,558 @@ export class BookingsService {
       select: {
         id: true,
         attendeeId: true,
+        bookingReference: true,
+        totalAmountKes: true,
+        status: true,
+        claimedReceiptCode: true,
+        expiresAt: true,
+        event: {
+          select: {
+            organizer: {
+              select: {
+                paymentMethods: {
+                  where: { isActive: true },
+                  orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+                  select: { methodType: true, shortcode: true, accountNumber: true, phoneNumber: true },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!booking) throw new NotFoundException('Booking not found');
+    if (booking.attendeeId !== userId) {
+      throw new ForbiddenException('You can only verify payment for your own bookings');
+    }
+
+    await this.logPaymentEvent(this.prisma, {
+      bookingId: booking.id,
+      eventType: 'SMS_PARSED',
+      actorId: userId,
+      source: 'SMS',
+      receiptCode,
+      amountKes: parsed.amountKes !== null ? Math.round(parsed.amountKes) : undefined,
+      metadata: {
+        destinationKind: parsed.destinationKind,
+        shortcode: parsed.shortcode,
+        accountRef: parsed.accountRef,
+      },
+    });
+
+    // Already CONFIRMED — return early (idempotent)
+    if (booking.status === BookingStatus.CONFIRMED) {
+      return {
+        attemptId: 'already-confirmed',
+        status: 'CONFIRMED',
+        expiresAt: new Date(),
+        message: 'Booking is already confirmed.',
+        redirectTo: `/tickets?bookingId=${encodeURIComponent(booking.id)}`,
+        booking: await this.getBookingById(booking.id, userId),
+      };
+    }
+
+    // CANCELLED is terminal — no re-verification possible.
+    if (booking.status === BookingStatus.CANCELLED) {
+      throw new BadRequestException(
+        'Cannot verify payment for a cancelled booking.',
+      );
+    }
+
+    // EXPIRED / FAILED / PENDING / PENDING_VERIFICATION / PAYMENT_RECEIVED:
+    // all allowed to proceed with verification. EXPIRED is the important
+    // one — the hold lapsed, but the user may have already paid. The
+    // confirm path accepts EXPIRED and will re-issue tickets + move the
+    // booking to CONFIRMED when the ledger matches.
+
+    const methods = booking.event.organizer?.paymentMethods ?? [];
+    const dest = this.matchesAnyPaymentMethod(parsed, methods, booking.bookingReference);
+    if (!dest.ok) {
+      await this.createPaymentClaim(this.prisma, {
+        bookingId: booking.id,
+        userId,
+        receiptCode,
+        smsSha256,
+        status: PaymentClaimStatus.REJECTED,
+        mismatchReason: dest.reason,
+      });
+      await this.logPaymentEvent(this.prisma, {
+        bookingId: booking.id,
+        eventType: 'DESTINATION_MISMATCH',
+        actorId: userId,
+        source: 'SMS',
+        receiptCode,
+        reason: dest.reason,
+      });
+      throw new BadRequestException(
+        'This M-Pesa message does not match the organizer payment destination. Check the number/shortcode and paste again.',
+      );
+    }
+
+    const parsedAmount = parsed.amountKes !== null ? Math.round(parsed.amountKes) : null;
+    if (parsedAmount !== null && parsedAmount < booking.totalAmountKes) {
+      const reason = `AMOUNT_MISMATCH: expected ${booking.totalAmountKes}, got ${parsedAmount}`;
+      await this.createPaymentClaim(this.prisma, {
+        bookingId: booking.id,
+        userId,
+        receiptCode,
+        smsSha256,
+        status: PaymentClaimStatus.REJECTED,
+        mismatchReason: reason,
+      });
+      await this.logPaymentEvent(this.prisma, {
+        bookingId: booking.id,
+        eventType: 'AMOUNT_MISMATCH',
+        actorId: userId,
+        source: 'SMS',
+        receiptCode,
+        amountKes: parsedAmount,
+        reason,
+      });
+      throw new BadRequestException(
+        `SMS amount (KES ${parsed.amountKes}) is less than booking total (KES ${booking.totalAmountKes}). Paste the correct M-Pesa message and try again.`,
+      );
+    }
+
+    const conflict = await this.prisma.paymentClaim.findFirst({
+      where: {
+        receiptCode,
+        bookingId: { not: booking.id },
+        status: { in: [PaymentClaimStatus.VERIFIED, PaymentClaimStatus.PENDING_REVIEW] },
+      },
+      select: { id: true },
+    });
+    if (conflict) {
+      await this.logPaymentEvent(this.prisma, {
+        bookingId: booking.id,
+        eventType: 'RECEIPT_ALREADY_CLAIMED',
+        actorId: userId,
+        source: 'SMS',
+        receiptCode,
+        reason: 'Claimed by another booking',
+      });
+      throw new ConflictException(
+        'This M-Pesa receipt code has already been claimed by another booking.',
+      );
+    }
+
+    // Fast path: ledger row already exists → confirm immediately
+    const ledgerTx = await this.prisma.mpesaLedgerTransaction.findUnique({
+      where: { receiptCode },
+    });
+    if (ledgerTx) {
+      await this.confirmFromLedger(
+        booking.id,
+        userId,
+        receiptCode,
+        smsSha256,
+        parsed,
+        ledgerTx,
+      );
+      const latest = await this.getBookingById(booking.id, userId);
+      return {
+        attemptId: 'fast-path',
+        status: 'CONFIRMED',
+        expiresAt: new Date(),
+        message: 'Transaction & booking complete — proceed to your tickets page.',
+        redirectTo: `/tickets?bookingId=${encodeURIComponent(booking.id)}`,
+        booking: latest,
+      };
+    }
+
+    // Slow path: 60s bounded attempt
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + VERIFICATION_WINDOW_MS);
+    const amountKes = parsedAmount ?? booking.totalAmountKes;
+
+    let attempt: { id: string; expiresAt: Date };
+    try {
+      attempt = await this.prisma.$transaction(async (tx) => {
+        const created = await tx.paymentVerificationAttempt.create({
+          data: {
+            bookingId: booking.id,
+            userId,
+            receiptCode,
+            smsSha256,
+            amountKes,
+            status: 'PENDING',
+            expiresAt,
+          },
+          select: { id: true, expiresAt: true },
+        });
+
+        // Do NOT write claimedReceiptCode here — @unique column belongs
+        // to the final allocation (confirmFromLedgerTx / C2B callback).
+        await tx.booking.update({
+          where: { id: booking.id },
+          data: {
+            status: BookingStatus.PENDING_VERIFICATION,
+            verificationNote: 'Checking M-Pesa confirmation…',
+          },
+        });
+
+        await this.upsertTicketPayment(tx, {
+          bookingId: booking.id,
+          receiptCode,
+          amountKes,
+          status: PaymentStatus.PENDING_REVIEW,
+          phone: parsed.phones[0] ?? null,
+          billReference: booking.bookingReference,
+        });
+
+        await this.logPaymentEvent(tx, {
+          bookingId: booking.id,
+          eventType: 'VERIFICATION_ATTEMPT_STARTED',
+          actorId: userId,
+          source: 'SMS',
+          receiptCode,
+          amountKes,
+          metadata: { attemptId: created.id, expiresAt: expiresAt.toISOString() },
+        });
+
+        return created;
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        await this.logPaymentEvent(this.prisma, {
+          bookingId: booking.id,
+          eventType: 'VERIFICATION_ATTEMPT_RACE_LOST',
+          actorId: userId,
+          source: 'SMS',
+          receiptCode,
+          reason: 'Unique constraint violation while starting verification attempt',
+        });
+        throw new ConflictException(
+          'This M-Pesa receipt code has already been claimed by another booking.',
+        );
+      }
+      throw err;
+    }
+
+    void this.runVerificationWindow(attempt.id);
+
+    return {
+      attemptId: attempt.id,
+      status: 'PENDING',
+      expiresAt,
+      message: 'Checking your M-Pesa message. This takes up to 60 seconds.',
+      pollUrl: `/bookings/${booking.id}/verify-payment/${attempt.id}`,
+    };
+  }
+
+  /**
+   * Background 60s window. Polls the ledger row every 3s.
+   */
+  private async runVerificationWindow(attemptId: string): Promise<void> {
+    try {
+      const attempt = await this.prisma.paymentVerificationAttempt.findUnique({
+        where: { id: attemptId },
+        select: {
+          id: true,
+          bookingId: true,
+          userId: true,
+          receiptCode: true,
+          smsSha256: true,
+          amountKes: true,
+          status: true,
+          expiresAt: true,
+        },
+      });
+      if (!attempt || attempt.status !== 'PENDING') return;
+
+      const deadline = attempt.expiresAt.getTime();
+
+      while (Date.now() < deadline) {
+        const ledger = await this.prisma.mpesaLedgerTransaction.findUnique({
+          where: { receiptCode: attempt.receiptCode },
+        });
+
+        if (ledger) {
+          try {
+            await this.confirmFromLedgerById(attempt, ledger);
+            return;
+          } catch {
+            // fall through to timeout if confirmation failed
+          }
+        }
+
+        await sleep(VERIFICATION_POLL_INTERVAL_MS);
+      }
+
+      const current = await this.prisma.paymentVerificationAttempt.findUnique({
+        where: { id: attemptId },
+        select: { status: true },
+      });
+      if (current && current.status !== 'PENDING') return;
+
+      await this.prisma.paymentVerificationAttempt.update({
+        where: { id: attemptId },
+        data: {
+          status: 'TIMED_OUT',
+          mismatchReason: 'NO_LEDGER_MATCH_WITHIN_60S',
+        },
+      });
+
+      await this.logPaymentEvent(this.prisma, {
+        bookingId: attempt.bookingId,
+        eventType: 'VERIFICATION_TIMED_OUT',
+        actorId: attempt.userId,
+        source: 'SMS',
+        receiptCode: attempt.receiptCode,
+        reason: 'No ledger match within 60 seconds',
+        metadata: { attemptId },
+      });
+    } catch {
+      try {
+        await this.prisma.paymentVerificationAttempt.update({
+          where: { id: attemptId },
+          data: {
+            status: 'TIMED_OUT',
+            mismatchReason: 'VERIFICATION_WINDOW_ERROR',
+          },
+        });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /**
+   * Called by the C2B callback when a ledger row lands. Resolves any pending
+   * attempt for that receipt immediately.
+   */
+  async resolveVerificationAttemptForReceipt(receiptCode: string): Promise<void> {
+    try {
+      const attempt = await this.prisma.paymentVerificationAttempt.findFirst({
+        where: { receiptCode, status: 'PENDING' },
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          bookingId: true,
+          userId: true,
+          receiptCode: true,
+          smsSha256: true,
+          amountKes: true,
+          expiresAt: true,
+        },
+      });
+      if (!attempt) return;
+      if (Date.now() > attempt.expiresAt.getTime()) return;
+
+      const ledger = await this.prisma.mpesaLedgerTransaction.findUnique({
+        where: { receiptCode },
+      });
+      if (!ledger) return;
+
+      await this.confirmFromLedgerById(attempt, ledger);
+    } catch {
+      // Callback handlers must never throw on attempt resolution.
+    }
+  }
+
+  /**
+   * Frontend polls this every ~3s for up to 60s.
+   */
+  async getVerificationAttempt(
+    bookingId: string,
+    attemptId: string,
+    userId: string,
+  ): Promise<VerificationAttemptResult> {
+    const attempt = await this.prisma.paymentVerificationAttempt.findFirst({
+      where: { id: attemptId, bookingId, userId },
+      select: {
+        id: true,
+        status: true,
+        expiresAt: true,
+        mismatchReason: true,
+        createdAt: true,
+      },
+    });
+    if (!attempt) throw new NotFoundException('Verification attempt not found');
+
+    if (attempt.status === 'CONFIRMED') {
+      return {
+        attemptId: attempt.id,
+        status: 'CONFIRMED',
+        expiresAt: attempt.expiresAt,
+        message: 'Payment confirmed. Your tickets are ready.',
+        redirectTo: `/tickets?bookingId=${encodeURIComponent(bookingId)}`,
+        booking: await this.getBookingById(bookingId, userId),
+      };
+    }
+
+    if (attempt.status === 'TIMED_OUT') {
+      return {
+        attemptId: attempt.id,
+        status: 'TIMED_OUT',
+        expiresAt: attempt.expiresAt,
+        retryable: true,
+        message:
+          'We could not confirm this M-Pesa message within 60 seconds. ' +
+          'Your reservation is still held — check the SMS and paste it again. ' +
+          'Do not pay twice; if you were debited it will be reconciled automatically.',
+      };
+    }
+
+    if (attempt.status === 'REJECTED') {
+      return {
+        attemptId: attempt.id,
+        status: 'REJECTED',
+        expiresAt: attempt.expiresAt,
+        retryable: true,
+        message:
+          attempt.mismatchReason ??
+          'This M-Pesa message could not be verified. Check it and paste again.',
+      };
+    }
+
+    const remainingMs = attempt.expiresAt.getTime() - Date.now();
+    if (remainingMs <= 0) {
+      await this.prisma.paymentVerificationAttempt
+        .update({
+          where: { id: attempt.id },
+          data: { status: 'TIMED_OUT', mismatchReason: 'NO_LEDGER_MATCH_WITHIN_60S' },
+        })
+        .catch(() => undefined);
+
+      return {
+        attemptId: attempt.id,
+        status: 'TIMED_OUT',
+        expiresAt: attempt.expiresAt,
+        retryable: true,
+        message:
+          'We could not confirm this M-Pesa message within 60 seconds. ' +
+          'Your reservation is still held — check the SMS and paste it again. ' +
+          'Do not pay twice; if you were debited it will be reconciled automatically.',
+      };
+    }
+
+    return {
+      attemptId: attempt.id,
+      status: 'PENDING',
+      expiresAt: attempt.expiresAt,
+      message: 'Still checking your M-Pesa message…',
+      pollUrl: `/bookings/${bookingId}/verify-payment/${attempt.id}`,
+    };
+  }
+
+  // ─────────────── ledger confirmation helpers ───────────────
+
+  private async confirmFromLedger(
+    bookingId: string,
+    userId: string,
+    receiptCode: string,
+    smsSha256: string,
+    parsed: ParsedMpesaSms,
+    ledgerTx: {
+      id: string;
+      shortcode: string;
+      amountKes: number;
+      payerPhoneMasked: string | null;
+      accountRef: string | null;
+      claimedBookingId: string | null;
+    },
+  ): Promise<void> {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await this.confirmFromLedgerTx(tx, {
+          bookingId,
+          userId,
+          receiptCode,
+          smsSha256,
+          parsed,
+          ledgerTx,
+        });
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        // Another confirmation path won the race — booking is already confirmed.
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private async confirmFromLedgerById(
+    attempt: {
+      id: string;
+      bookingId: string;
+      userId: string;
+      receiptCode: string;
+      smsSha256: string;
+    },
+    ledgerTx: {
+      id: string;
+      shortcode: string;
+      amountKes: number;
+      payerPhoneMasked: string | null;
+      accountRef: string | null;
+      claimedBookingId: string | null;
+    },
+  ): Promise<void> {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await this.confirmFromLedgerTx(tx, {
+          bookingId: attempt.bookingId,
+          userId: attempt.userId,
+          receiptCode: attempt.receiptCode,
+          smsSha256: attempt.smsSha256,
+          parsed: {
+            receiptCode: attempt.receiptCode,
+            amountKes: ledgerTx.amountKes,
+            phones: ledgerTx.payerPhoneMasked ? [ledgerTx.payerPhoneMasked] : [],
+            shortcode: ledgerTx.shortcode,
+            accountRef: ledgerTx.accountRef,
+            destinationKind: null,
+          },
+          ledgerTx,
+        });
+
+        await tx.paymentVerificationAttempt.update({
+          where: { id: attempt.id },
+          data: { status: 'CONFIRMED' },
+        });
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        // Lost race — mark attempt confirmed, booking already confirmed by winner.
+        await this.prisma.paymentVerificationAttempt
+          .update({
+            where: { id: attempt.id },
+            data: { status: 'CONFIRMED' },
+          })
+          .catch(() => undefined);
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private async confirmFromLedgerTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      bookingId: string;
+      userId: string;
+      receiptCode: string;
+      smsSha256: string;
+      parsed: ParsedMpesaSms;
+      ledgerTx: {
+        id: string;
+        shortcode: string;
+        amountKes: number;
+        payerPhoneMasked: string | null;
+        accountRef: string | null;
+        claimedBookingId: string | null;
+      };
+    },
+  ): Promise<void> {
+    const { bookingId, userId, receiptCode, smsSha256, parsed, ledgerTx } = params;
+    const now = new Date();
+
+    const booking = await tx.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        id: true,
         bookingReference: true,
         totalAmountKes: true,
         status: true,
@@ -957,342 +1561,130 @@ export class BookingsService {
       },
     });
     if (!booking) throw new NotFoundException('Booking not found');
-    if (booking.attendeeId !== userId) throw new ForbiddenException('You can only verify payment for your own bookings');
 
-    // Fix 8 — log the parse attempt regardless of what happens next.
-    await this.logPaymentEvent(this.prisma, {
-      bookingId: booking.id,
-      eventType: 'SMS_PARSED',
-      actorId: userId,
-      source: 'SMS',
-      receiptCode,
-      amountKes: parsed.amountKes !== null ? Math.round(parsed.amountKes) : undefined,
-      metadata: {
-        destinationKind: parsed.destinationKind,
-        shortcode: parsed.shortcode,
-        accountRef: parsed.accountRef,
-      },
-    });
-
-    if (booking.status === BookingStatus.CONFIRMED) {
-      return {
-        status: 'CONFIRMED' as const,
-        receiptCode: booking.claimedReceiptCode ?? receiptCode,
-        message: 'Booking is already confirmed.',
-        redirectTo: `/tickets?bookingId=${encodeURIComponent(booking.id)}`,
-        booking: await this.getBookingById(booking.id, userId),
-      };
-    }
-    if (booking.status === BookingStatus.CANCELLED || booking.status === BookingStatus.EXPIRED) {
-      throw new BadRequestException(`Cannot verify payment for a ${booking.status.toLowerCase()} booking.`);
-    }
-
-    const methods = booking.event.organizer?.paymentMethods ?? [];
-    const dest = this.matchesAnyPaymentMethod(parsed, methods, booking.bookingReference);
-    if (!dest.ok) {
-      const claim = await this.createPaymentClaim(this.prisma, {
+    if (ledgerTx.claimedBookingId && ledgerTx.claimedBookingId !== booking.id) {
+      await this.logPaymentEvent(tx, {
         bookingId: booking.id,
-        userId,
-        receiptCode,
-        smsSha256,
-        status: PaymentClaimStatus.REJECTED,
-        mismatchReason: dest.reason,
-      });
-      await this.logPaymentEvent(this.prisma, {
-        bookingId: booking.id,
-        claimId: claim.id,
-        eventType: 'DESTINATION_MISMATCH',
+        ledgerId: ledgerTx.id,
+        eventType: 'LEDGER_ALREADY_ALLOCATED',
         actorId: userId,
         source: 'SMS',
         receiptCode,
-        reason: dest.reason,
       });
-      throw new BadRequestException('This M-Pesa message does not match the organizer payment destination for this booking.');
+      throw new ConflictException(
+        'This M-Pesa receipt code has already been allocated to another booking.',
+      );
     }
 
-    const parsedAmount = parsed.amountKes !== null ? Math.round(parsed.amountKes) : null;
-    if (parsedAmount !== null && parsedAmount < booking.totalAmountKes) {
-      const reason = `AMOUNT_MISMATCH: expected ${booking.totalAmountKes}, got ${parsedAmount}`;
-      const claim = await this.createPaymentClaim(this.prisma, {
+    const methods = booking.event.organizer?.paymentMethods ?? [];
+    const expectedCodes = methods
+      .map((m) => (m.shortcode || m.phoneNumber || '').replace(/\D/g, ''))
+      .filter(Boolean);
+    const ledgerCode = ledgerTx.shortcode.replace(/\D/g, '');
+    if (expectedCodes.length && ledgerCode && !expectedCodes.includes(ledgerCode)) {
+      const reason = `LEDGER_SHORTCODE_MISMATCH: expected ${expectedCodes.join('/')}, got ${ledgerCode}`;
+      await this.createPaymentClaim(tx, {
         bookingId: booking.id,
         userId,
+        ledgerTxId: ledgerTx.id,
         receiptCode,
         smsSha256,
         status: PaymentClaimStatus.REJECTED,
         mismatchReason: reason,
       });
-      await this.logPaymentEvent(this.prisma, {
+      await this.logPaymentEvent(tx, {
         bookingId: booking.id,
-        claimId: claim.id,
-        eventType: 'AMOUNT_MISMATCH',
+        ledgerId: ledgerTx.id,
+        eventType: 'LEDGER_SHORTCODE_MISMATCH',
         actorId: userId,
         source: 'SMS',
         receiptCode,
-        amountKes: parsedAmount,
         reason,
       });
       throw new BadRequestException(
-        `SMS amount (KES ${parsed.amountKes}) is less than booking total (KES ${booking.totalAmountKes})`,
+        'Ledger M-Pesa payment was sent to a different recipient than this event organizer.',
       );
     }
 
-    const now = new Date();
-    const amountKes = parsedAmount ?? booking.totalAmountKes;
-
-    let txStatus: 'CONFIRMED' | 'PENDING_VERIFICATION';
-
-    try {
-      txStatus = await this.prisma.$transaction(async (tx) => {
-        // Fix 3 — same-booking idempotency: if this booking already has an
-        // active claim for this receipt, do not write another one.
-        const existingOwnClaim = await tx.paymentClaim.findFirst({
-          where: {
-            bookingId: booking.id,
-            receiptCode,
-            status: {
-              in: [PaymentClaimStatus.VERIFIED, PaymentClaimStatus.PENDING_REVIEW],
-            },
-          },
-          select: { id: true, status: true, ledgerTxId: true },
-          orderBy: { createdAt: 'desc' },
-        });
-        if (existingOwnClaim) {
-          const current = await tx.booking.findUnique({
-            where: { id: booking.id },
-            select: { status: true },
-          });
-          await this.logPaymentEvent(tx, {
-            bookingId: booking.id,
-            claimId: existingOwnClaim.id,
-            eventType: 'SMS_REPLAY_SAME_BOOKING',
-            actorId: userId,
-            source: 'SMS',
-            receiptCode,
-          });
-          if (current?.status === BookingStatus.CONFIRMED) return 'CONFIRMED' as const;
-          return 'PENDING_VERIFICATION' as const;
-        }
-
-        // Cross-booking conflict check (unchanged behaviour)
-        const conflict = await tx.paymentClaim.findFirst({
-          where: {
-            receiptCode,
-            bookingId: { not: booking.id },
-            status: { in: [PaymentClaimStatus.VERIFIED, PaymentClaimStatus.PENDING_REVIEW] },
-          },
-          select: { id: true },
-        });
-        if (conflict) {
-          await this.logPaymentEvent(tx, {
-            bookingId: booking.id,
-            eventType: 'RECEIPT_ALREADY_CLAIMED',
-            actorId: userId,
-            source: 'SMS',
-            receiptCode,
-            reason: 'Claimed by another booking',
-          });
-          throw new ConflictException('This M-Pesa receipt code has already been claimed by another booking.');
-        }
-
-        const ledgerTx = await tx.mpesaLedgerTransaction.findUnique({ where: { receiptCode } });
-
-        if (ledgerTx) {
-          if (ledgerTx.claimedBookingId && ledgerTx.claimedBookingId !== booking.id) {
-            await this.logPaymentEvent(tx, {
-              bookingId: booking.id,
-              ledgerId: ledgerTx.id,
-              eventType: 'LEDGER_ALREADY_ALLOCATED',
-              actorId: userId,
-              source: 'SMS',
-              receiptCode,
-            });
-            throw new ConflictException('This M-Pesa receipt code has already been allocated to another booking.');
-          }
-
-          const expectedCodes = methods
-            .map((m) => (m.shortcode || m.phoneNumber || '').replace(/\D/g, ''))
-            .filter(Boolean);
-          const ledgerCode = ledgerTx.shortcode.replace(/\D/g, '');
-          if (expectedCodes.length && ledgerCode && !expectedCodes.includes(ledgerCode)) {
-            const reason = `LEDGER_SHORTCODE_MISMATCH: expected ${expectedCodes.join('/')}, got ${ledgerCode}`;
-            const claim = await this.createPaymentClaim(tx, {
-              bookingId: booking.id,
-              userId,
-              ledgerTxId: ledgerTx.id,
-              receiptCode,
-              smsSha256,
-              status: PaymentClaimStatus.REJECTED,
-              mismatchReason: reason,
-            });
-            await this.logPaymentEvent(tx, {
-              bookingId: booking.id,
-              claimId: claim.id,
-              ledgerId: ledgerTx.id,
-              eventType: 'LEDGER_SHORTCODE_MISMATCH',
-              actorId: userId,
-              source: 'SMS',
-              receiptCode,
-              reason,
-            });
-            throw new BadRequestException('Ledger M-Pesa payment was sent to a different recipient than this event organizer.');
-          }
-
-          if (ledgerTx.amountKes < booking.totalAmountKes) {
-            const reason = `LEDGER_AMOUNT_MISMATCH: expected ${booking.totalAmountKes}, got ${ledgerTx.amountKes}`;
-            const claim = await this.createPaymentClaim(tx, {
-              bookingId: booking.id,
-              userId,
-              ledgerTxId: ledgerTx.id,
-              receiptCode,
-              smsSha256,
-              status: PaymentClaimStatus.REJECTED,
-              mismatchReason: reason,
-            });
-            await this.logPaymentEvent(tx, {
-              bookingId: booking.id,
-              claimId: claim.id,
-              ledgerId: ledgerTx.id,
-              eventType: 'LEDGER_AMOUNT_MISMATCH',
-              actorId: userId,
-              source: 'SMS',
-              receiptCode,
-              amountKes: ledgerTx.amountKes,
-              reason,
-            });
-            throw new BadRequestException(
-              `Ledger payment (KES ${ledgerTx.amountKes}) is less than booking total (KES ${booking.totalAmountKes}).`,
-            );
-          }
-
-          await tx.mpesaLedgerTransaction.update({
-            where: { id: ledgerTx.id },
-            data: { claimedBookingId: booking.id, status: MpesaLedgerStatus.ALLOCATED },
-          });
-          await tx.booking.update({
-            where: { id: booking.id },
-            data: { claimedReceiptCode: receiptCode, verificationNote: 'Matched M-Pesa ledger transaction.' },
-          });
-          const verifiedClaim = await this.createPaymentClaim(tx, {
-            bookingId: booking.id,
-            userId,
-            ledgerTxId: ledgerTx.id,
-            receiptCode,
-            smsSha256,
-            status: PaymentClaimStatus.VERIFIED,
-          });
-          await this.upsertTicketPayment(tx, {
-            bookingId: booking.id,
-            receiptCode,
-            amountKes: ledgerTx.amountKes,
-            status: PaymentStatus.SUCCESS,
-            phone: ledgerTx.payerPhoneMasked ?? parsed.phones[0] ?? null,
-            billReference: ledgerTx.accountRef ?? booking.bookingReference,
-            processedAt: now,
-          });
-
-          await this.logPaymentEvent(tx, {
-            bookingId: booking.id,
-            claimId: verifiedClaim.id,
-            ledgerId: ledgerTx.id,
-            eventType: 'LEDGER_MATCHED',
-            actorId: userId,
-            source: 'SMS',
-            receiptCode,
-            amountKes: ledgerTx.amountKes,
-          });
-
-          await this.confirmBookingPayment(booking.id, tx);
-
-          await this.logPaymentEvent(tx, {
-            bookingId: booking.id,
-            claimId: verifiedClaim.id,
-            eventType: 'BOOKING_CONFIRMED',
-            actorId: userId,
-            source: 'SMS',
-            receiptCode,
-          });
-
-          return 'CONFIRMED' as const;
-        }
-
-        await tx.booking.update({
-          where: { id: booking.id },
-          data: {
-            status: BookingStatus.PENDING_VERIFICATION,
-            claimedReceiptCode: receiptCode,
-            verificationNote: 'Receipt submitted; awaiting M-Pesa ledger callback or organizer reconciliation.',
-          },
-        });
-        const pendingClaim = await this.createPaymentClaim(tx, {
-          bookingId: booking.id,
-          userId,
-          receiptCode,
-          smsSha256,
-          status: PaymentClaimStatus.PENDING_REVIEW,
-        });
-        await this.upsertTicketPayment(tx, {
-          bookingId: booking.id,
-          receiptCode,
-          amountKes,
-          status: PaymentStatus.PENDING_REVIEW,
-          phone: parsed.phones[0] ?? null,
-          billReference: booking.bookingReference,
-        });
-
-        await this.logPaymentEvent(tx, {
-          bookingId: booking.id,
-          claimId: pendingClaim.id,
-          eventType: 'CLAIM_PENDING_REVIEW',
-          actorId: userId,
-          source: 'SMS',
-          receiptCode,
-          amountKes,
-        });
-
-        return 'PENDING_VERIFICATION' as const;
-      });
-    } catch (err) {
-      // Fix 1 — a P2002 from any of the three unique constraints
-      // (bookings_claimed_receipt_code_key, payments_mpesa_receipt_key,
-      // payment_claims_receipt_code_active_key / sms_sha256_active_key)
-      // means another request won the race. Report it as a 409.
-      if (
-        err instanceof Prisma.PrismaClientKnownRequestError &&
-        err.code === 'P2002'
-      ) {
-        await this.logPaymentEvent(this.prisma, {
-          bookingId: booking.id,
-          eventType: 'RECEIPT_CLAIM_RACE_LOST',
-          actorId: userId,
-          source: 'SMS',
-          receiptCode,
-          reason: 'Unique constraint violation on concurrent claim',
-        });
-        throw new ConflictException(
-          'This M-Pesa receipt code has already been claimed by another booking.',
-        );
-      }
-      throw err;
-    }
-
-    const latest = await this.getBookingById(booking.id, userId);
-    if (txStatus === 'PENDING_VERIFICATION') {
-      return {
-        status: 'PENDING_VERIFICATION' as const,
+    if (ledgerTx.amountKes < booking.totalAmountKes) {
+      const reason = `LEDGER_AMOUNT_MISMATCH: expected ${booking.totalAmountKes}, got ${ledgerTx.amountKes}`;
+      await this.createPaymentClaim(tx, {
+        bookingId: booking.id,
+        userId,
+        ledgerTxId: ledgerTx.id,
         receiptCode,
-        message: 'Receipt recorded. Awaiting M-Pesa ledger reconciliation before confirming your tickets.',
-        booking: latest,
-      };
+        smsSha256,
+        status: PaymentClaimStatus.REJECTED,
+        mismatchReason: reason,
+      });
+      await this.logPaymentEvent(tx, {
+        bookingId: booking.id,
+        ledgerId: ledgerTx.id,
+        eventType: 'LEDGER_AMOUNT_MISMATCH',
+        actorId: userId,
+        source: 'SMS',
+        receiptCode,
+        amountKes: ledgerTx.amountKes,
+        reason,
+      });
+      throw new BadRequestException(
+        `Ledger payment (KES ${ledgerTx.amountKes}) is less than booking total (KES ${booking.totalAmountKes}).`,
+      );
     }
 
-    return {
-      status: 'CONFIRMED' as const,
+    await tx.mpesaLedgerTransaction.update({
+      where: { id: ledgerTx.id },
+      data: { claimedBookingId: booking.id, status: MpesaLedgerStatus.ALLOCATED },
+    });
+    await tx.booking.update({
+      where: { id: booking.id },
+      data: {
+        claimedReceiptCode: receiptCode,
+        verificationNote: 'Matched M-Pesa ledger transaction.',
+      },
+    });
+    const verifiedClaim = await this.createPaymentClaim(tx, {
+      bookingId: booking.id,
+      userId,
+      ledgerTxId: ledgerTx.id,
       receiptCode,
-      message: 'Transaction & booking complete — proceed to your tickets page.',
-      redirectTo: `/tickets?bookingId=${encodeURIComponent(booking.id)}`,
-      booking: latest,
-    };
+      smsSha256,
+      status: PaymentClaimStatus.VERIFIED,
+    });
+    await this.upsertTicketPayment(tx, {
+      bookingId: booking.id,
+      receiptCode,
+      amountKes: ledgerTx.amountKes,
+      status: PaymentStatus.SUCCESS,
+      phone: ledgerTx.payerPhoneMasked ?? parsed.phones[0] ?? null,
+      billReference: ledgerTx.accountRef ?? booking.bookingReference,
+      processedAt: now,
+    });
+
+    await this.logPaymentEvent(tx, {
+      bookingId: booking.id,
+      claimId: verifiedClaim.id,
+      ledgerId: ledgerTx.id,
+      eventType: 'LEDGER_MATCHED',
+      actorId: userId,
+      source: 'SMS',
+      receiptCode,
+      amountKes: ledgerTx.amountKes,
+    });
+
+    await this.confirmBookingPayment(booking.id, tx);
+
+    await this.logPaymentEvent(tx, {
+      bookingId: booking.id,
+      claimId: verifiedClaim.id,
+      eventType: 'BOOKING_CONFIRMED',
+      actorId: userId,
+      source: 'SMS',
+      receiptCode,
+    });
   }
+
+  // ─────────────── organizer listings ───────────────
 
   async listEventBookingsForOrganizer(
     eventId: string,
@@ -1410,6 +1802,8 @@ export class BookingsService {
     return { eventId: event.id, eventTitle: event.title, summary, items };
   }
 
+  // ─────────────── check-in ───────────────
+
   async checkInTicket(userId: string, userRole: string | undefined, dto: CheckInTicketDto) {
     const code = dto.ticketCode?.trim();
     const token = dto.qrToken?.trim();
@@ -1486,6 +1880,20 @@ export class BookingsService {
     return { alreadyCheckedIn: false, ticket: updatedTicket };
   }
 
+  // ─────────────── confirmation ───────────────
+
+  /**
+   * Confirms a booking and issues all e-tickets atomically.
+   *
+   * Accepts transition from PENDING, PENDING_VERIFICATION, PAYMENT_RECEIVED,
+   * EXPIRED, and FAILED. That's intentional: a user with an expired hold
+   * (or a booking that hard-failed a previous verification) may still have
+   * a valid M-Pesa receipt — confirmation should re-issue their tickets.
+   *
+   * Idempotent: safe to call from the SMS path, the 60s window, the C2B
+   * callback, or a manual reconciliation. If already CONFIRMED, it still
+   * re-issues any missing e-tickets.
+   */
   async confirmBookingPayment(bookingId: string, txClient?: Prisma.TransactionClient) {
     const run = async (tx: Prisma.TransactionClient) => {
       const booking = await tx.booking.findUnique({
@@ -1512,6 +1920,24 @@ export class BookingsService {
         return { ...booking, eTickets };
       }
 
+      // Capacity check for EXPIRED/FAILED confirmations: the seat was
+      // released when the hold expired, so it may have been taken. We
+      // refuse to confirm if it would push quantitySold past quantityTotal.
+      if (
+        booking.status === BookingStatus.EXPIRED ||
+        booking.status === BookingStatus.FAILED
+      ) {
+        const tier = await tx.ticketTier.findUnique({
+          where: { id: booking.ticketTierId },
+          select: { quantityTotal: true, quantitySold: true },
+        });
+        if (tier && tier.quantitySold + seatsCount > tier.quantityTotal) {
+          throw new BadRequestException(
+            'This ticket tier sold out while your payment was being verified. Please contact support for a refund.',
+          );
+        }
+      }
+
       const confirmedAt = new Date();
       const transitioned = await tx.booking.updateMany({
         where: {
@@ -1522,6 +1948,7 @@ export class BookingsService {
               BookingStatus.PENDING_VERIFICATION,
               BookingStatus.PAYMENT_RECEIVED,
               BookingStatus.EXPIRED,
+              BookingStatus.FAILED,
             ],
           },
         },
@@ -1549,16 +1976,19 @@ export class BookingsService {
       type: 'BOOKING_CONFIRMED',
       title: 'Ticket Confirmed',
       message: `Booking ${result.bookingReference} is confirmed and your e-tickets are ready.`,
-      metadata: { bookingId: result.id, bookingReference: result.bookingReference, eventId: result.eventId },
+      metadata: {
+        bookingId: result.id,
+        bookingReference: result.bookingReference,
+        eventId: result.eventId,
+        ticketCount: result.eTickets.length,
+      },
     });
 
     return result;
   }
 
-  /**
-   * Fix 8 — expose the payment event log so the booking page can show
-   * a single chronological story instead of hunting through three fields.
-   */
+  // ─────────────── audit trail ───────────────
+
   async getBookingPaymentEvents(bookingId: string, userId: string, userRole?: string) {
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },

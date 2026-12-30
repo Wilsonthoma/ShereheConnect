@@ -4,13 +4,33 @@ import {
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'crypto';
 
 export interface StkPushResponse {
   MerchantRequestID: string;
-  CheckoutRequestID: string;
+  CheckoutRequestID: string;  
   ResponseCode: string;
   ResponseDescription: string;
   CustomerMessage: string;
+}
+
+export interface B2cPushResponse {
+  ConversationID: string;
+  OriginatorConversationID: string;
+  ResponseCode: string;
+  ResponseDescription: string;
+}
+
+export interface ParsedB2cResult {
+  conversationId: string;
+  originatorConversationId: string;
+  transactionId: string;
+  transactionAmount: number;
+  transactionReceipt: string;
+  resultCode: number;
+  resultDesc: string;
+  success: boolean;
+  parameters: Record<string, unknown>;
 }
 
 @Injectable()
@@ -51,7 +71,7 @@ export class DarajaService {
   private async fetchAccessToken(): Promise<string> {
     const consumerKey = this.config.getOrThrow<string>('MPESA_CONSUMER_KEY');
     const consumerSecret = this.config.getOrThrow<string>(
-      'MPESA_CONSUMER_SECRET',
+      'MPESA_CONSUMER_SECRET', 
     );
     const auth = Buffer.from(`${consumerKey}:${consumerSecret}`).toString(
       'base64',
@@ -163,5 +183,67 @@ export class DarajaService {
     }
 
     return data as StkPushResponse;
+  }
+
+  async initiateB2C(params: {
+    phoneNumber: string;
+    amountKes: number;
+    remarks: string;
+    occasion: string;
+    resultUrl: string;
+    timeoutUrl: string;
+  }): Promise<B2cPushResponse> {
+    const token = await this.getAccessToken();
+    const originatorConversationId = randomUUID();
+    const res = await fetch(`${this.baseUrl}/mpesa/b2c/v3/paymentrequest`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        OriginatorConversationID: originatorConversationId,
+        InitiatorName: this.config.getOrThrow<string>('MPESA_B2C_INITIATOR_NAME'),
+        SecurityCredential: this.config.getOrThrow<string>('MPESA_B2C_SECURITY_CREDENTIAL'),
+        CommandID: 'BusinessPayment',
+        Amount: Math.round(params.amountKes),
+        PartyA: this.config.getOrThrow<string>('MPESA_SHORTCODE'),
+        PartyB: this.formatMsisdn(params.phoneNumber),
+        Remarks: params.remarks.slice(0, 100),
+        QueueTimeOutURL: params.timeoutUrl,
+        ResultURL: params.resultUrl,
+        Occasion: params.occasion.slice(0, 100),
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as Record<string, any>;
+    if (!res.ok || String(data.ResponseCode) !== '0') {
+      throw new InternalServerErrorException(
+        data.errorMessage || data.ResponseDescription || 'M-Pesa B2C initiation failed.',
+      );
+    }
+    return data as B2cPushResponse;
+  }
+
+  parseB2CResult(payload: unknown): ParsedB2cResult {
+    const root = (payload as any)?.Result ?? {};
+    const rawParameters = root.ResultParameters?.ResultParameter;
+    const parameters: Record<string, unknown> = {};
+    for (const item of Array.isArray(rawParameters) ? rawParameters : []) {
+      if (item?.Key != null) parameters[String(item.Key)] = item.Value;
+    }
+    const resultCode = Number(root.ResultCode ?? 1);
+    return {
+      conversationId: String(root.ConversationID ?? ''),
+      originatorConversationId: String(root.OriginatorConversationID ?? ''),
+      transactionId: String(parameters.TransactionID ?? ''),
+      transactionAmount: Number(parameters.TransactionAmount ?? 0) || 0,
+      transactionReceipt: String(parameters.TransactionReceipt ?? ''),
+      resultCode,
+      resultDesc: String(root.ResultDesc ?? ''),
+      success: resultCode === 0,
+      parameters,
+    };
   }
 }

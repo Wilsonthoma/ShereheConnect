@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui';
 import { AttendeePageShell } from '@/components/layout/AttendeePageShell';
 import { ProtectedRoute } from '@/components/auth/ProtectedRoute';
@@ -12,6 +13,8 @@ import {
   type BookingStatus,
 } from '@/lib/bookingsApi';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
+
+const VERIFICATION_TIMEOUT_MS = 60_000;
 
 function getBookingTickets(booking: BookingRecord) {
   if (Array.isArray(booking.eTickets) && booking.eTickets.length > 0) {
@@ -55,14 +58,61 @@ function useCountdown(
   return remaining;
 }
 
+function statusLabel(status: BookingStatus): string {
+  switch (status) {
+    case 'PENDING':
+      return 'Awaiting Payment';
+    case 'PENDING_VERIFICATION':
+      return 'Verifying Payment';
+    case 'PAYMENT_RECEIVED':
+      return 'Payment Received';
+    case 'CONFIRMED':
+      return 'Confirmed';
+    case 'EXPIRED':
+      return 'Expired';
+    case 'FAILED':
+      return 'Failed';
+    case 'CANCELLED':
+      return 'Cancelled';
+    case 'CHECKED_IN':
+      return 'Checked In';
+    default:
+      return status;
+  }
+}
+
+function statusTone(status: BookingStatus): string {
+  switch (status) {
+    case 'CONFIRMED':
+    case 'CHECKED_IN':
+      return 'border-emerald-400/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300';
+    case 'PENDING_VERIFICATION':
+      return 'border-amber-400/60 bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300';
+    case 'PENDING':
+    case 'PAYMENT_RECEIVED':
+      return 'border-[#29ABE2]/50 bg-[#E0F2FE]/70 dark:bg-[#29ABE2]/15 text-[#1A8CC4] dark:text-[#29ABE2]';
+    case 'EXPIRED':
+    case 'FAILED':
+      return 'border-red-400/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300';
+    case 'CANCELLED':
+      return 'border-slate-400/60 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300';
+    default:
+      return 'border-slate-400/60 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300';
+  }
+}
+
 function BookingCard({
   booking,
   onCancel,
+  onReleaseAndRestart,
   cancellingId,
+  releasingId,
 }: {
   booking: BookingRecord;
   onCancel: (id: string) => void;
+  onReleaseAndRestart: (booking: BookingRecord) => void;
   cancellingId: string | null;
+  releasingId: string | null;
 }) {
   const { t, language } = useLanguage();
   const localeTag = language === 'sw' ? 'sw-KE' : 'en-KE';
@@ -98,13 +148,27 @@ function BookingCard({
   };
 
   const isPending = booking.status === 'PENDING';
+  const isVerifying = booking.status === 'PENDING_VERIFICATION';
+  const isExpired = booking.status === 'EXPIRED';
+
+  const verificationTimedOut =
+    isVerifying &&
+    (() => {
+      const anchor = new Date(booking.updatedAt || booking.createdAt).getTime();
+      return Date.now() - anchor > VERIFICATION_TIMEOUT_MS;
+    })();
+
   const countdown = useCountdown(
     booking.expiresAt,
     isPending,
     t('bookings.card.expiredSuffix'),
   );
+
   const canCancel =
-    booking.status === 'PENDING' || booking.status === 'PAYMENT_RECEIVED';
+    booking.status === 'PENDING' ||
+    booking.status === 'PAYMENT_RECEIVED' ||
+    verificationTimedOut;
+
   const tickets = getBookingTickets(booking);
   const isGroup = Boolean(booking.ticketTier.isGroupSubgroup);
   const occupants =
@@ -118,6 +182,19 @@ function BookingCard({
     booking.ticketTier.pricingMode === 'BUNDLE_FIXED'
       ? t('common.pricing.fixedBundle')
       : t('common.pricing.perOccupant');
+
+  const payUrl = `/bookings/${booking.id}/pay`;
+
+  const needsPayment =
+    isPending || isVerifying || isExpired || booking.status === 'FAILED';
+
+  const payButtonLabel = isVerifying
+    ? verificationTimedOut
+      ? 'Re-Paste M-Pesa SMS'
+      : 'View Verification'
+    : isExpired || booking.status === 'FAILED'
+      ? 'Verify Payment'
+      : 'Complete Payment';
 
   return (
     <article className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#3A3A3A] p-5 space-y-4 transition-colors">
@@ -147,8 +224,12 @@ function BookingCard({
           </p>
         </div>
 
-        <span className="rounded-full border border-[#29ABE2]/40 bg-[#E0F2FE]/70 dark:bg-[#29ABE2]/15 px-3 py-1 text-xs font-semibold text-[#1A8CC4] dark:text-[#29ABE2]">
-          {booking.status}
+        <span
+          className={`rounded-full border px-3 py-1 text-xs font-semibold ${statusTone(booking.status)}`}
+        >
+          {verificationTimedOut
+            ? 'Verification Timed Out'
+            : statusLabel(booking.status)}
         </span>
       </div>
 
@@ -197,22 +278,57 @@ function BookingCard({
           </p>
           <p className="font-semibold font-mono text-slate-900 dark:text-white">
             {isPending
-              ? countdown || '15:00'
+              ? countdown || '05:00'
               : formatDateTime(booking.createdAt)}
           </p>
         </div>
       </div>
 
-      {isPending && booking.totalAmountKes > 0 && (
-        <div className="rounded-xl bg-slate-50 dark:bg-[#2B2B2B] border border-slate-200 dark:border-slate-700 p-3.5 text-xs space-y-1">
-          <p className="font-semibold text-slate-900 dark:text-white">
-            {t('bookings.card.payHeading')}
+      {isVerifying && !verificationTimedOut && (
+        <div className="rounded-xl bg-amber-50 dark:bg-amber-950/20 border border-amber-300/60 dark:border-amber-800/60 p-3.5 text-xs space-y-1">
+          <p className="font-semibold text-amber-800 dark:text-amber-200">
+            Verifying your M-Pesa message…
           </p>
-          <p className="text-slate-600 dark:text-slate-300">
-            {t('bookings.card.payBody', {
-              amount: formatKes(booking.totalAmountKes),
-              ref: booking.bookingReference,
-            })}
+          <p className="text-amber-700 dark:text-amber-300">
+            This takes up to 60 seconds. Open the payment page to see live
+            status.
+          </p>
+        </div>
+      )}
+
+      {isVerifying && verificationTimedOut && (
+        <div className="rounded-xl bg-red-50 dark:bg-red-950/20 border border-red-300/60 dark:border-red-800/60 p-3.5 text-xs space-y-1">
+          <p className="font-semibold text-red-800 dark:text-red-200">
+            Verification timed out
+          </p>
+          <p className="text-red-700 dark:text-red-300">
+            We could not confirm this M-Pesa message within 60 seconds. Open
+            the payment page to paste the SMS again, or cancel to release the
+            hold and start afresh.
+          </p>
+        </div>
+      )}
+
+      {isExpired && (
+        <div className="rounded-xl bg-red-50 dark:bg-red-950/20 border border-red-300/60 dark:border-red-800/60 p-3.5 text-xs space-y-1">
+          <p className="font-semibold text-red-800 dark:text-red-200">
+            Reservation expired
+          </p>
+          <p className="text-red-700 dark:text-red-300">
+            Your 5-minute hold expired and the tickets were released. Release
+            this expired hold to reserve afresh, or verify if you already paid.
+          </p>
+        </div>
+      )}
+
+      {booking.status === 'FAILED' && (
+        <div className="rounded-xl bg-red-50 dark:bg-red-950/20 border border-red-300/60 dark:border-red-800/60 p-3.5 text-xs space-y-1">
+          <p className="font-semibold text-red-800 dark:text-red-200">
+            Payment failed
+          </p>
+          <p className="text-red-700 dark:text-red-300">
+            The M-Pesa message could not be verified. Open the payment page to
+            try again.
           </p>
         </div>
       )}
@@ -239,7 +355,7 @@ function BookingCard({
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <div className="flex items-center gap-4 text-sm">
+        <div className="flex flex-wrap items-center gap-3 text-sm">
           {tickets.length > 0 && (
             <Link
               href={`/tickets?bookingId=${encodeURIComponent(booking.id)}`}
@@ -252,6 +368,39 @@ function BookingCard({
                   })}
             </Link>
           )}
+
+          {needsPayment && (
+            <Link
+              href={payUrl}
+              className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-bold text-white transition-colors ${
+                isVerifying && verificationTimedOut
+                  ? 'bg-red-500 hover:bg-red-600'
+                  : isVerifying
+                    ? 'bg-amber-500 hover:bg-amber-600'
+                    : 'bg-coddy-blue hover:bg-coddy-blue-hover'
+              }`}
+            >
+              {payButtonLabel}
+            </Link>
+          )}
+
+          {isExpired && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              isLoading={releasingId === booking.id}
+              disabled={
+                releasingId === booking.id || cancellingId === booking.id
+              }
+              onClick={() => onReleaseAndRestart(booking)}
+              className="rounded-full px-4 py-1.5 h-auto text-xs font-semibold"
+            >
+              {releasingId === booking.id
+                ? 'Releasing…'
+                : 'Release & Reserve Again'}
+            </Button>
+          )}
         </div>
 
         {canCancel && (
@@ -260,7 +409,7 @@ function BookingCard({
             variant="danger"
             size="sm"
             isLoading={cancellingId === booking.id}
-            disabled={cancellingId === booking.id}
+            disabled={cancellingId === booking.id || releasingId === booking.id}
             onClick={() => onCancel(booking.id)}
           >
             {cancellingId === booking.id
@@ -275,11 +424,13 @@ function BookingCard({
 
 function BookingsContent() {
   const { t } = useLanguage();
+  const router = useRouter();
   const [bookings, setBookings] = useState<BookingRecord[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [releasingId, setReleasingId] = useState<string | null>(null);
 
   const loadBookings = useCallback(async () => {
     setLoading(true);
@@ -300,6 +451,17 @@ function BookingsContent() {
     void loadBookings();
   }, [loadBookings]);
 
+  useEffect(() => {
+    const hasVerifying = bookings.some(
+      (b) => b.status === 'PENDING_VERIFICATION',
+    );
+    if (!hasVerifying) return;
+    const timer = window.setInterval(() => {
+      void loadBookings();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [bookings, loadBookings]);
+
   async function handleCancel(id: string) {
     setCancellingId(id);
     setError(null);
@@ -313,11 +475,40 @@ function BookingsContent() {
         setError(err.message);
         await loadBookings();
       } else {
-        setError(err instanceof Error ? err.message : t('bookings.error.cancel'));
+        setError(
+          err instanceof Error ? err.message : t('bookings.error.cancel'),
+        );
       }
     } finally {
       setCancellingId(null);
     }
+  }
+
+  async function handleReleaseAndRestart(booking: BookingRecord) {
+    setReleasingId(booking.id);
+    setError(null);
+    try {
+      await bookingsApi.cancelBooking(booking.id, {
+        reason: 'Released expired hold to start a fresh reservation',
+      });
+    } catch (err) {
+      if (
+        !(err instanceof BookingsApiError) ||
+        (err.status !== 400 && err.status !== 404 && err.status !== 409)
+      ) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to release this expired reservation right now.',
+        );
+        setReleasingId(null);
+        return;
+      }
+    }
+    const targetHref = booking.event?.slug
+      ? `/events/${encodeURIComponent(booking.event.slug)}`
+      : '/events';
+    router.push(targetHref);
   }
 
   return (
@@ -347,12 +538,14 @@ function BookingsContent() {
               className="rounded-xl border-[1.5px] border-slate-300 dark:border-slate-600 bg-white dark:bg-[#3A3A3A] px-3 py-2 text-sm font-medium text-slate-900 dark:text-white outline-none focus:border-[#29ABE2]"
             >
               <option value="">{t('bookings.filter.all')}</option>
-              <option value="PENDING">PENDING</option>
-              <option value="PAYMENT_RECEIVED">PAYMENT_RECEIVED</option>
-              <option value="CONFIRMED">CONFIRMED</option>
-              <option value="EXPIRED">EXPIRED</option>
-              <option value="CANCELLED">CANCELLED</option>
-              <option value="CHECKED_IN">CHECKED_IN</option>
+              <option value="PENDING">Awaiting Payment</option>
+              <option value="PENDING_VERIFICATION">Verifying Payment</option>
+              <option value="PAYMENT_RECEIVED">Payment Received</option>
+              <option value="CONFIRMED">Confirmed</option>
+              <option value="EXPIRED">Expired</option>
+              <option value="FAILED">Failed</option>
+              <option value="CANCELLED">Cancelled</option>
+              <option value="CHECKED_IN">Checked In</option>
             </select>
           </div>
         </div>
@@ -389,7 +582,9 @@ function BookingsContent() {
                 key={booking.id}
                 booking={booking}
                 onCancel={handleCancel}
+                onReleaseAndRestart={handleReleaseAndRestart}
                 cancellingId={cancellingId}
+                releasingId={releasingId}
               />
             ))}
           </div>

@@ -12,12 +12,14 @@ import { C2bTicketPaymentService } from './c2b-ticket-payment.service';
 import type { C2bCallbackPayload } from './c2b-ticket-payment.service';
 import { SubscriptionsPaymentService } from './subscriptions-payment.service';
 import { InitiateSubscriptionDto } from './dto/initiate-subscription.dto';
+import { C2bInboundService } from './c2b-inbound.service';
 
 @Controller('payments')
 export class PaymentsController {
   constructor(
     private readonly c2bTicketPayments: C2bTicketPaymentService,
     private readonly subscriptionsPayment: SubscriptionsPaymentService,
+    private readonly c2bInbound: C2bInboundService,
   ) {}
 
   @Post('c2b/validation')
@@ -26,8 +28,8 @@ export class PaymentsController {
     @Headers('x-mpesa-callback-secret') secretHeader?: string,
     @Query('token') queryToken?: string,
   ) {
-    this.c2bTicketPayments.verifyCallbackSecret(secretHeader, queryToken);
-    return this.c2bTicketPayments.handleValidation(payload);
+    this.c2bInbound.verifyCallbackSecret(secretHeader, queryToken);
+    return this.c2bInbound.handleValidation(payload);
   }
 
   @Post('c2b/confirmation')
@@ -36,8 +38,8 @@ export class PaymentsController {
     @Headers('x-mpesa-callback-secret') secretHeader?: string,
     @Query('token') queryToken?: string,
   ) {
-    this.c2bTicketPayments.verifyCallbackSecret(secretHeader, queryToken);
-    return this.c2bTicketPayments.handleConfirmation(payload);
+    this.c2bInbound.verifyCallbackSecret(secretHeader, queryToken);
+    return this.c2bInbound.handleConfirmation(payload);
   }
 
   @UseGuards(JwtAuthGuard)

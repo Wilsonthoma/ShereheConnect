@@ -25,7 +25,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { BookingsService } from '../bookings/bookings.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { C2bTicketPaymentService } from './c2b-ticket-payment.service';
+import { C2bInboundService } from './c2b-inbound.service';
 
 interface AllocateLedgerDto {
   bookingId?: string;
@@ -51,7 +51,7 @@ export class PaymentsReconciliationController {
     private readonly prisma: PrismaService,
     private readonly bookingsService: BookingsService,
     private readonly notifications: NotificationsService,
-    private readonly c2bTicketPayments: C2bTicketPaymentService,
+    private readonly c2bInbound: C2bInboundService,
   ) {}
 
   private assertStaffOrAdmin(req: AuthenticatedRequest): void {
@@ -436,7 +436,7 @@ export class PaymentsReconciliationController {
     const amountKes = claim.ledgerTx?.amountKes ?? undefined;
     const shortcode = claim.ledgerTx?.shortcode ?? undefined;
 
-    return this.c2bTicketPayments.handleConfirmation({
+    return this.c2bInbound.handleConfirmation({
       TransID: receiptCode,
       BillRefNumber: billRef,
       TransAmount: amountKes,

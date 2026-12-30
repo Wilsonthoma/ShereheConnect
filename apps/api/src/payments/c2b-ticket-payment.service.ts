@@ -71,6 +71,7 @@ const BOOKING_MATCH_SELECT = {
 } satisfies Prisma.BookingSelect;
 
 @Injectable()
+/** @deprecated Legacy organizer payment matching. Use C2bInboundService for central C2B callbacks. */
 export class C2bTicketPaymentService {
   private readonly logger = new Logger(C2bTicketPaymentService.name);
 
@@ -166,10 +167,7 @@ export class C2bTicketPaymentService {
     const booking = await this.findMatchingBooking(billRef);
 
     if (!booking) {
-      return {
-        ResultCode: '0',
-        ResultDesc: 'Accepted for ledger recording',
-      };
+      return { ResultCode: '0', ResultDesc: 'Accepted for ledger recording' };
     }
 
     if (
@@ -209,10 +207,7 @@ export class C2bTicketPaymentService {
       }
     }
 
-    return {
-      ResultCode: '0',
-      ResultDesc: 'Accepted',
-    };
+    return { ResultCode: '0', ResultDesc: 'Accepted' };
   }
 
   async handleConfirmation(payload: C2bCallbackPayload) {
@@ -273,22 +268,15 @@ export class C2bTicketPaymentService {
         );
       }
 
-      // ── Fix 8 — log C2B callback receipt ──
       await tx.paymentEvent
         .create({
           data: {
             ledgerId: ledgerTx.id,
-            eventType: isNewLedger
-              ? 'C2B_LEDGER_RECEIVED'
-              : 'C2B_LEDGER_UPDATED',
+            eventType: isNewLedger ? 'C2B_LEDGER_RECEIVED' : 'C2B_LEDGER_UPDATED',
             source: 'C2B_CALLBACK',
             receiptCode,
             amountKes,
-            metadata: {
-              shortcode,
-              accountRef,
-              isNewLedger,
-            },
+            metadata: { shortcode, accountRef, isNewLedger },
           },
         })
         .catch(() => undefined);
@@ -338,10 +326,7 @@ export class C2bTicketPaymentService {
         };
       }
 
-      if (
-        ledgerTx.claimedBookingId &&
-        ledgerTx.claimedBookingId !== booking.id
-      ) {
+      if (ledgerTx.claimedBookingId && ledgerTx.claimedBookingId !== booking.id) {
         throw new ConflictException(
           `Receipt ${receiptCode} is already allocated to another booking`,
         );
@@ -362,7 +347,6 @@ export class C2bTicketPaymentService {
             },
           });
         }
-        // ── Fix 8 — log amount mismatch ──
         await tx.paymentEvent
           .create({
             data: {
@@ -450,7 +434,6 @@ export class C2bTicketPaymentService {
         },
       });
 
-      // ── Fix 8 — log ledger allocation ──
       await tx.paymentEvent
         .create({
           data: {
@@ -467,7 +450,6 @@ export class C2bTicketPaymentService {
 
       await this.bookingsService.confirmBookingPayment(booking.id, tx);
 
-      // ── Fix 8 — log booking confirmation ──
       await tx.paymentEvent
         .create({
           data: {
@@ -491,6 +473,18 @@ export class C2bTicketPaymentService {
         bookingReference: booking.bookingReference,
       };
     });
+
+    // Resolve any in-flight SMS verification attempt for this receipt.
+    // Runs AFTER the transaction commits so it opens its own transaction.
+    if (receiptCode) {
+      try {
+        await this.bookingsService.resolveVerificationAttemptForReceipt(receiptCode);
+      } catch (err) {
+        this.logger.warn(
+          `Failed to resolve verification attempt for ${receiptCode}: ${(err as Error).message}`,
+        );
+      }
+    }
 
     if (
       result.status === 'ALLOCATED' &&

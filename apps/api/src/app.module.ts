@@ -15,6 +15,7 @@ import { NotificationsModule } from './notifications/notifications.module';
 import { OrganizerModule } from './organizer/organizer.module';
 import { PaymentsModule } from './payments/payments.module';
 import { BookingsModule } from './bookings/bookings.module';
+import { PayoutsModule } from './payouts/payouts.module';
 
 @Module({
   imports: [
@@ -37,6 +38,7 @@ import { BookingsModule } from './bookings/bookings.module';
     OrganizerModule,
     PaymentsModule,
     BookingsModule,
+    PayoutsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

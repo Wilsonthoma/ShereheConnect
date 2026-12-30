@@ -10,10 +10,14 @@ import {
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
-import { bookingsApi, type BookingRecord } from '@/lib/bookingsApi';
+import {
+  bookingsApi,
+  BookingsApiError,
+  type BookingRecord,
+} from '@/lib/bookingsApi';
 import { getToken } from '@/lib/auth';
 import { useLanguage } from '@/lib/i18n/LanguageContext';
-import { FullPageLoader } from '@/components/ui';
+import { Button, FullPageLoader } from '@/components/ui';
 import {
   ACTIVE_BOOKING_STATUSES,
   API_BASE_URL,
@@ -62,6 +66,15 @@ function parseJsonSafe(raw: string): Record<string, unknown> | null {
     return null;
   }
 }
+
+const RESUME_PAYMENT_STATUSES = new Set<string>([
+  'PENDING',
+  'PENDING_VERIFICATION',
+  'EXPIRED',
+  'FAILED',
+]);
+
+const VERIFICATION_WINDOW_MS = 60_000;
 
 export default function EventDetailPage() {
   const params = useParams<{ slug: string }>();
@@ -132,9 +145,11 @@ export default function EventDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [activeOverviewTab, setActiveOverviewTab] =
     useState<OverviewTab>('OVERVIEW');
+
   const [existingBooking, setExistingBooking] = useState<BookingRecord | null>(
     null,
   );
+  const [releasingBooking, setReleasingBooking] = useState(false);
 
   const [attendanceMode, setAttendanceMode] =
     useState<AttendanceMode>('INDIVIDUAL');
@@ -289,20 +304,39 @@ export default function EventDetailPage() {
                 ? (myBookingsRes as { items: BookingRecord[] }).items
                 : [];
 
-            const activeMatch = list.find(
-              (b) =>
-                b.event?.id === loadedEvent.id &&
-                ACTIVE_BOOKING_STATUSES.has(String(b.status).toUpperCase()),
+            const matchesForEvent = list.filter(
+              (b) => b.event?.id === loadedEvent.id,
             );
-            if (activeMatch) {
-              setExistingBooking(activeMatch);
+
+            const blocking = matchesForEvent.find((b) =>
+              ACTIVE_BOOKING_STATUSES.has(String(b.status).toUpperCase()),
+            );
+            if (blocking) {
+              setExistingBooking(blocking);
+            } else {
+              const resumable = matchesForEvent
+                .filter((b) =>
+                  RESUME_PAYMENT_STATUSES.has(String(b.status).toUpperCase()),
+                )
+                .sort(
+                  (a, b) =>
+                    new Date(b.createdAt).getTime() -
+                    new Date(a.createdAt).getTime(),
+                )[0];
+              if (resumable) {
+                setExistingBooking(resumable);
+              }
             }
           } catch {
             // Non-blocking; backend enforces duplicate booking constraints
           }
         }
       } catch (err) {
-        if (!active || controller.signal.aborted || (err as Error)?.name === 'AbortError') {
+        if (
+          !active ||
+          controller.signal.aborted ||
+          (err as Error)?.name === 'AbortError'
+        ) {
           return;
         }
         setError(
@@ -353,6 +387,90 @@ export default function EventDetailPage() {
     return calculateTierSubtotalKes(selectedTier, quantity);
   }, [selectedTier, quantity]);
 
+  const resumeAction = useMemo(() => {
+    if (!existingBooking) return null;
+    const status = String(existingBooking.status).toUpperCase();
+    const href = `/bookings/${encodeURIComponent(existingBooking.id)}/pay`;
+
+    const isTimedOutVerification =
+      status === 'PENDING_VERIFICATION' &&
+      (() => {
+        const anchor = new Date(
+          existingBooking.updatedAt || existingBooking.createdAt,
+        ).getTime();
+        return (
+          Number.isFinite(anchor) && Date.now() - anchor > VERIFICATION_WINDOW_MS
+        );
+      })();
+
+    if (status === 'PENDING_VERIFICATION') {
+      return {
+        href,
+        label: isTimedOutVerification ? 'Re-Paste M-Pesa SMS' : 'View Verification',
+        tone: isTimedOutVerification ? ('red' as const) : ('amber' as const),
+        hint: isTimedOutVerification
+          ? 'Verification timed out after 60s. Release this hold to start afresh, or open payment to re-paste.'
+          : 'We are checking your M-Pesa message. Open to see live status.',
+        canRelease: isTimedOutVerification,
+      };
+    }
+    if (status === 'EXPIRED') {
+      return {
+        href,
+        label: 'Verify Payment (Hold Expired)',
+        tone: 'red' as const,
+        hint: 'Your hold expired. Release to start afresh, or verify your M-Pesa SMS if you already paid.',
+        canRelease: true,
+      };
+    }
+    if (status === 'FAILED') {
+      return {
+        href,
+        label: 'Retry Payment Verification',
+        tone: 'red' as const,
+        hint: 'The M-Pesa message could not be verified. Release to start afresh or try again.',
+        canRelease: true,
+      };
+    }
+    if (status === 'PENDING') {
+      return {
+        href,
+        label: 'Complete Payment',
+        tone: 'blue' as const,
+        hint: 'Your booking is awaiting payment. Complete it to get your tickets.',
+        canRelease: false,
+      };
+    }
+    return null;
+  }, [existingBooking]);
+
+  async function handleReleaseExistingBooking() {
+    if (!existingBooking || releasingBooking) return;
+    setReleasingBooking(true);
+    setBookingError(null);
+    try {
+      await bookingsApi.cancelBooking(existingBooking.id, {
+        reason: 'Released expired or timed-out hold to start afresh',
+      });
+      setExistingBooking(null);
+    } catch (err) {
+      if (
+        err instanceof BookingsApiError &&
+        (err.status === 400 || err.status === 404 || err.status === 409)
+      ) {
+        setExistingBooking(null);
+      } else {
+        setBookingError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to release this reservation right now.',
+        );
+      }
+    } finally {
+      setReleasingBooking(false);
+    }
+  }
+
   async function handleBookTickets(e: FormEvent) {
     e.preventDefault();
     if (!event || !selectedTier || submitting) return;
@@ -383,7 +501,8 @@ export default function EventDetailPage() {
 
       router.push(`/bookings/${encodeURIComponent(booking.id)}/pay`);
     } catch (err) {
-      const status = (err as { status?: number; statusCode?: number })?.status ??
+      const status =
+        (err as { status?: number; statusCode?: number })?.status ??
         (err as { statusCode?: number })?.statusCode;
       const message =
         err instanceof Error ? err.message : tr('evt.detail.createFailed');
@@ -453,32 +572,103 @@ export default function EventDetailPage() {
           />
         </section>
 
-        <TicketBookingPanel
-          tiers={tiers}
-          individualTiers={individualTiers}
-          groupTiers={groupTiers}
-          subgroupOptions={subgroupOptions}
-          selectedSubgroupKey={selectedSubgroupKey}
-          visibleTiers={visibleTiers}
-          attendanceMode={attendanceMode}
-          selectedTier={selectedTier}
-          quantity={quantity}
-          maxSelectable={maxSelectable}
-          estimatedOccupants={estimatedOccupants}
-          totalKes={totalKes}
-          existingBooking={existingBooking}
-          submitting={submitting}
-          bookingError={bookingError}
-          tr={tr}
-          formatKes={formatKes}
-          formatGroupCategoryLabel={formatGroupCategoryLabel}
-          onSelectAttendanceMode={(mode) => applyModeSelection(mode)}
-          onSelectSingleSubgroup={(opt) => applyModeSelection('GROUP', opt.key)}
-          onSelectTierId={setSelectedTierId}
-          onChangeQuantity={setQuantity}
-          onClearBookingError={() => setBookingError(null)}
-          onSubmit={handleBookTickets}
-        />
+        <aside className="lg:col-span-1 w-full space-y-4">
+          {resumeAction && (
+            <section
+              className={`w-full rounded-2xl border p-4 space-y-3 ${
+                resumeAction.tone === 'amber'
+                  ? 'border-amber-400/60 bg-amber-50 dark:bg-amber-950/20'
+                  : resumeAction.tone === 'red'
+                    ? 'border-red-400/60 bg-red-50 dark:bg-red-950/20'
+                    : 'border-[#29ABE2]/50 bg-[#E0F2FE]/70 dark:bg-[#29ABE2]/15'
+              }`}
+            >
+              <div className="space-y-1">
+                <p
+                  className={`text-sm font-bold ${
+                    resumeAction.tone === 'amber'
+                      ? 'text-amber-800 dark:text-amber-200'
+                      : resumeAction.tone === 'red'
+                        ? 'text-red-800 dark:text-red-200'
+                        : 'text-[#1A8CC4] dark:text-[#29ABE2]'
+                  }`}
+                >
+                  You already have a booking for this event
+                </p>
+                <p
+                  className={`text-xs ${
+                    resumeAction.tone === 'amber'
+                      ? 'text-amber-700 dark:text-amber-300'
+                      : resumeAction.tone === 'red'
+                        ? 'text-red-700 dark:text-red-300'
+                        : 'text-[#1A8CC4] dark:text-[#29ABE2]'
+                  }`}
+                >
+                  {resumeAction.hint}
+                </p>
+                <p className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                  {existingBooking?.bookingReference}
+                </p>
+              </div>
+              <div className="flex flex-col gap-2">
+                <Link
+                  href={resumeAction.href}
+                  className={`inline-flex items-center justify-center w-full rounded-full px-5 py-2.5 text-sm font-bold text-white transition-colors ${
+                    resumeAction.tone === 'amber'
+                      ? 'bg-amber-500 hover:bg-amber-600'
+                      : resumeAction.tone === 'red'
+                        ? 'bg-red-500 hover:bg-red-600'
+                        : 'bg-coddy-blue hover:bg-coddy-blue-hover'
+                  }`}
+                >
+                  {resumeAction.label}
+                </Link>
+                {resumeAction.canRelease && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    isLoading={releasingBooking}
+                    disabled={releasingBooking || submitting}
+                    onClick={handleReleaseExistingBooking}
+                    className="w-full rounded-full"
+                  >
+                    {releasingBooking ? 'Releasing…' : 'Release & Start Afresh'}
+                  </Button>
+                )}
+              </div>
+            </section>
+          )}
+
+          <TicketBookingPanel
+            tiers={tiers}
+            individualTiers={individualTiers}
+            groupTiers={groupTiers}
+            subgroupOptions={subgroupOptions}
+            selectedSubgroupKey={selectedSubgroupKey}
+            visibleTiers={visibleTiers}
+            attendanceMode={attendanceMode}
+            selectedTier={selectedTier}
+            quantity={quantity}
+            maxSelectable={maxSelectable}
+            estimatedOccupants={estimatedOccupants}
+            totalKes={totalKes}
+            existingBooking={existingBooking}
+            submitting={submitting}
+            bookingError={bookingError}
+            tr={tr}
+            formatKes={formatKes}
+            formatGroupCategoryLabel={formatGroupCategoryLabel}
+            onSelectAttendanceMode={(mode) => applyModeSelection(mode)}
+            onSelectSingleSubgroup={(opt) =>
+              applyModeSelection('GROUP', opt.key)
+            }
+            onSelectTierId={setSelectedTierId}
+            onChangeQuantity={setQuantity}
+            onClearBookingError={() => setBookingError(null)}
+            onSubmit={handleBookTickets}
+          />
+        </aside>
       </div>
     </main>
   );

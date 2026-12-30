@@ -30,10 +30,7 @@ export class BookingsController {
   }
 
   @Get('my')
-  listMyBookings(
-    @CurrentUser() user: any,
-    @Query() filter: BookingFilterDto,
-  ) {
+  listMyBookings(@CurrentUser() user: any, @Query() filter: BookingFilterDto) {
     return this.bookingsService.listMyBookings(user.id, filter);
   }
 
@@ -61,20 +58,50 @@ export class BookingsController {
   }
 
   /**
-   * Fix 8 — chronological payment event log for a booking.
-   * MUST be declared before the `@Get(':id')` route below, otherwise
-   * `:id/events` would be captured by `:id` with id = "abc/events".
+   * Poll endpoint for the 60-second bounded verification window.
+   * MUST be declared before `@Get(':id')` — otherwise `:id/verify-payment/:attemptId`
+   * would be captured by `:id`.
    */
-  @Get(':id/events')
-  getBookingPaymentEvents(
+  @Get(':id/verify-payment/:attemptId')
+  getVerificationAttempt(
     @CurrentUser() user: any,
     @Param('id') id: string,
+    @Param('attemptId') attemptId: string,
   ) {
-    return this.bookingsService.getBookingPaymentEvents(
+    return this.bookingsService.getVerificationAttempt(
       id,
+      attemptId,
       user.id,
-      user.role,
     );
+  }
+
+  /**
+   * Start a verification attempt. Instant validation errors (bad SMS,
+   * wrong destination, short amount, receipt claimed elsewhere) throw
+   * 400/409 synchronously. If the ledger row exists → returns CONFIRMED
+   * and the booking is already ticket-issued. Otherwise returns PENDING
+   * with a 60s window and a pollUrl.
+   */
+  @Post(':id/verify-sms')
+  verifyPaymentBySms(
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: VerifyMpesaDto,
+  ) {
+    return this.bookingsService.verifyPaymentBySms(id, user.id, dto.smsText);
+  }
+
+  /**
+   * Chronological payment event log. MUST be before `@Get(':id')`.
+   */
+  @Get(':id/events')
+  getBookingPaymentEvents(@CurrentUser() user: any, @Param('id') id: string) {
+    return this.bookingsService.getBookingPaymentEvents(id, user.id, user.role);
+  }
+
+  @Get(':id/payment-info')
+  getBookingPaymentInfo(@CurrentUser() user: any, @Param('id') id: string) {
+    return this.bookingsService.getBookingPaymentInfo(id, user.id, user.role);
   }
 
   @Get(':id')
@@ -89,14 +116,5 @@ export class BookingsController {
     @Body() dto: CancelBookingDto,
   ) {
     return this.bookingsService.cancelBooking(id, user.id, dto);
-  }
-
-  @Post(':id/verify-sms')
-  verifyPaymentBySms(
-    @CurrentUser() user: any,
-    @Param('id') id: string,
-    @Body() dto: VerifyMpesaDto,
-  ) {
-    return this.bookingsService.verifyPaymentBySms(id, user.id, dto.smsText);
   }
 }
