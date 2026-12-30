@@ -8,7 +8,6 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { C2bTicketPaymentService } from './c2b-ticket-payment.service';
 import type { C2bCallbackPayload } from './c2b-ticket-payment.service';
 import { SubscriptionsPaymentService } from './subscriptions-payment.service';
 import { InitiateSubscriptionDto } from './dto/initiate-subscription.dto';
@@ -17,7 +16,6 @@ import { C2bInboundService } from './c2b-inbound.service';
 @Controller('payments')
 export class PaymentsController {
   constructor(
-    private readonly c2bTicketPayments: C2bTicketPaymentService,
     private readonly subscriptionsPayment: SubscriptionsPaymentService,
     private readonly c2bInbound: C2bInboundService,
   ) {}
@@ -58,7 +56,6 @@ export class PaymentsController {
     @Query('token') queryToken?: string,
   ) {
     const callbackSecret = (secretHeader || queryToken || '').trim() || undefined;
-    this.c2bTicketPayments.verifyCallbackSecret(secretHeader, queryToken);
     return this.subscriptionsPayment.handleStkCallback(payload, callbackSecret);
   }
 }

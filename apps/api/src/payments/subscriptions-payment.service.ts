@@ -23,6 +23,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { DarajaService } from './daraja.service';
 import { InitiateSubscriptionDto } from './dto/initiate-subscription.dto';
+import { TicketStkPaymentService } from './ticket-stk-payment.service';
 
 type StkInitMeta = {
   organizerId?: string;
@@ -39,6 +40,7 @@ export class SubscriptionsPaymentService {
     private readonly daraja: DarajaService,
     private readonly notifications: NotificationsService,
     private readonly config: ConfigService,
+    private readonly ticketStkPayments: TicketStkPaymentService,
   ) {}
 
   private assertCallbackSecret(callbackSecret?: string): void {
@@ -205,13 +207,16 @@ export class SubscriptionsPaymentService {
     const now = new Date();
 
     const payment = await this.prisma.payment.findFirst({
-      where: {
-        checkoutRequestId,
-        paymentType: PaymentType.SUBSCRIPTION_PAYMENT,
-      },
+      where: { checkoutRequestId },
     });
     if (!payment) {
       return { ResultCode: 0, ResultDesc: 'Accepted (untracked request)' };
+    }
+    if (payment.paymentType === PaymentType.TICKET_PAYMENT) {
+      return this.ticketStkPayments.handleStkCallback(payload, checkoutRequestId);
+    }
+    if (payment.paymentType !== PaymentType.SUBSCRIPTION_PAYMENT) {
+      return { ResultCode: 0, ResultDesc: 'Accepted (unsupported payment type)' };
     }
     if (
       payment.status === PaymentStatus.SUCCESS ||

@@ -130,6 +130,7 @@ enum PayoutStatus {
   COMPLETED
   FAILED
   REVERSED
+  MANUAL_REQUIRED
 }
 
 enum PaymentClaimStatus {
@@ -238,13 +239,15 @@ model OrganizerProfile {
   completedEvents  Int           @default(0) @map("completed_events")
   disputeCount     Int           @default(0) @map("dispute_count")
   payoutPhone      String?       @map("payout_phone") @db.VarChar(20)
-  payoutMethod     String?       @map("payout_method") @db.VarChar(30)
+  payoutMethodCode String?       @map("payout_method") @db.VarChar(30)
+  payoutMethodId   String?       @map("payout_method_id") @db.Uuid
   createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz
   updatedAt        DateTime      @updatedAt @map("updated_at") @db.Timestamptz
 
   user           User              @relation(fields: [userId], references: [id], onDelete: Cascade)
   kycReviewer    User?             @relation("KycReviewer", fields: [kycReviewedBy], references: [id])
   paymentMethods PaymentMethod[]
+  payoutMethod   PaymentMethod? @relation("OrganizerPayoutMethod", fields: [payoutMethodId], references: [id], onDelete: SetNull)
   subscriptions  Subscription[]
   events         Event[]
   payouts        OrganizerPayout[]
@@ -313,6 +316,7 @@ model PaymentMethod {
   updatedAt     DateTime          @updatedAt @map("updated_at") @db.Timestamptz
 
   organizer OrganizerProfile @relation(fields: [organizerId], references: [id], onDelete: Cascade)
+  payoutForOrganizers OrganizerProfile[] @relation("OrganizerPayoutMethod")
 
   @@index([organizerId, isActive, isDefault])
   @@map("payment_methods")
@@ -540,7 +544,7 @@ model OrganizerPayout {
   feeKes            Int          @map("fee_kes")
   netKes            Int          @map("net_kes")
   feeRateBps        Int          @map("fee_rate_bps")
-  mpesaPhone        String       @map("mpesa_phone") @db.VarChar(20)
+  mpesaPhone        String?      @map("mpesa_phone") @db.VarChar(20)
   b2cConversationId String?      @map("b2c_conversation_id") @db.VarChar(100)
   b2cOriginatorId   String?      @map("b2c_originator_id") @db.VarChar(100)
   b2cReceipt        String?      @map("b2c_receipt") @db.VarChar(50)

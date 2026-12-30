@@ -1,61 +1,85 @@
-import { Body, Controller, Get, Headers, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { UnauthorizedException } from '@nestjs/common';
-import { timingSafeEqual } from 'crypto';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  NotFoundException,
+  Param,
+  Patch,
+  Post,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { PrismaService } from '../prisma/prisma.service';
 import { PayoutService } from './payouts.service';
-import { UpdatePayoutPhoneDto } from './dto/update-payout-phone.dto';
 import { PayoutFilterDto } from './dto/payout-filter.dto';
+import { UpdatePayoutMethodDto } from './dto/update-payout-method.dto';
+import { SetPayoutSettingDto } from './dto/set-payout-setting.dto';
+import { MarkManualPayoutDto } from './dto/mark-manual-payout.dto';
+
+interface AuthenticatedRequest {
+  user: { id: string };
+}
 
 @Controller()
 export class PayoutsController {
   constructor(
     private readonly payouts: PayoutService,
     private readonly prisma: PrismaService,
-    private readonly config: ConfigService,
   ) {}
 
-  private verifySecret(header?: string, queryToken?: string) {
-    const expected = this.config.get<string>('MPESA_CALLBACK_SECRET')?.trim();
-    if (!expected) return;
-    const candidate = (header || queryToken || '').trim();
-    if (!candidate) throw new UnauthorizedException('Missing callback authentication token');
-    const a = Buffer.from(candidate);
-    const b = Buffer.from(expected);
-    if (a.length !== b.length || !timingSafeEqual(a, b)) throw new UnauthorizedException('Invalid callback authentication token');
-  }
-
-  private async organizerId(userId: string) {
-    const profile = await this.prisma.organizerProfile.findUnique({ where: { userId } });
-    if (!profile) throw new UnauthorizedException('Organizer profile not found');
+  private async organizerId(userId: string): Promise<string> {
+    const profile = await this.prisma.organizerProfile.findUnique({
+      where: { userId },
+      select: { id: true },
+    });
+    if (!profile) throw new NotFoundException('Organizer profile not found.');
     return profile.id;
   }
 
   @UseGuards(JwtAuthGuard)
   @Get('payouts/me')
-  listMine(@Req() req: any, @Query() filter: PayoutFilterDto) {
-    return this.organizerId(req.user.id).then((id) => this.payouts.listForOrganizer(id, filter));
+  async listMine(
+    @Req() req: AuthenticatedRequest,
+    @Query() filter: PayoutFilterDto,
+  ) {
+    return this.payouts.listForOrganizer(
+      await this.organizerId(req.user.id),
+      filter,
+    );
   }
 
   @UseGuards(JwtAuthGuard)
   @Get('payouts/me/summary')
-  summary(@Req() req: any) {
-    return this.organizerId(req.user.id).then((id) => this.payouts.getPendingSettlementSummary(id));
+  async summary(@Req() req: AuthenticatedRequest) {
+    return this.payouts.getPendingSettlementSummary(
+      await this.organizerId(req.user.id),
+    );
   }
 
   @UseGuards(JwtAuthGuard)
   @Get('payouts/:id')
-  detail(@Req() req: any, @Param('id') id: string) {
-    return this.organizerId(req.user.id).then((organizerId) => this.payouts.getPayoutDetail(id, organizerId));
+  async detail(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    return this.payouts.getPayoutDetail(
+      id,
+      await this.organizerId(req.user.id),
+    );
   }
 
   @UseGuards(JwtAuthGuard)
-  @Patch('payouts/me/phone')
-  updatePhone(@Req() req: any, @Body() body: UpdatePayoutPhoneDto) {
-    return this.organizerId(req.user.id).then((id) => this.payouts.updatePayoutPhone(id, body.phone));
+  @Patch('payouts/me/payment-method')
+  async updatePaymentMethod(
+    @Req() req: AuthenticatedRequest,
+    @Body() body: UpdatePayoutMethodDto,
+  ) {
+    return this.payouts.updatePayoutMethod(
+      await this.organizerId(req.user.id),
+      body.paymentMethodId,
+    );
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -69,7 +93,7 @@ export class PayoutsController {
   @Roles('ADMIN')
   @Post('admin/payouts/run')
   runAll() {
-    return this.payouts.runDailyPayout();
+    return this.payouts.runMonthlyPayout();
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -81,8 +105,18 @@ export class PayoutsController {
 
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('ADMIN')
+  @Post('admin/payouts/:id/mark-manual-paid')
+  markManualPaid(
+    @Param('id') id: string,
+    @Body() body: MarkManualPayoutDto,
+  ) {
+    return this.payouts.markManualPaid(id, body.reference);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN')
   @Post('admin/settings')
-  setSetting(@Body() body: { key: string; value: string }) {
+  setSetting(@Body() body: SetPayoutSettingDto) {
     return this.payouts.setSetting(body.key, body.value);
   }
 
@@ -94,14 +128,26 @@ export class PayoutsController {
   }
 
   @Post('payments/b2c/callback')
-  b2cCallback(@Headers('x-mpesa-callback-secret') secret?: string, @Query('token') token?: string, @Body() body?: unknown) {
-    this.verifySecret(secret, token);
-    return this.payouts.handleB2cCallback(body);
+  b2cCallback(
+    @Headers('x-mpesa-callback-secret') secretHeader: string | undefined,
+    @Query('token') queryToken: string | undefined,
+    @Body() payload: unknown,
+  ) {
+    return this.payouts.handleB2cCallback(
+      payload,
+      (secretHeader || queryToken || '').trim() || undefined,
+    );
   }
 
   @Post('payments/b2c/timeout')
-  b2cTimeout(@Headers('x-mpesa-callback-secret') secret?: string, @Query('token') token?: string, @Body() body?: unknown) {
-    this.verifySecret(secret, token);
-    return this.payouts.handleB2cTimeout(body);
+  b2cTimeout(
+    @Headers('x-mpesa-callback-secret') secretHeader: string | undefined,
+    @Query('token') queryToken: string | undefined,
+    @Body() payload: unknown,
+  ) {
+    return this.payouts.handleB2cTimeout(
+      payload,
+      (secretHeader || queryToken || '').trim() || undefined,
+    );
   }
 }

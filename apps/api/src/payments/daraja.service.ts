@@ -31,6 +31,13 @@ export interface ParsedB2cResult {
   resultDesc: string;
   success: boolean;
   parameters: Record<string, unknown>;
+  completedAt: string | null;
+  receiverPublicName: string | null;
+  raw: unknown;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 @Injectable()
@@ -189,7 +196,7 @@ export class DarajaService {
     phoneNumber: string;
     amountKes: number;
     remarks: string;
-    occasion: string;
+    occasion?: string;
     resultUrl: string;
     timeoutUrl: string;
   }): Promise<B2cPushResponse> {
@@ -212,38 +219,77 @@ export class DarajaService {
         Remarks: params.remarks.slice(0, 100),
         QueueTimeOutURL: params.timeoutUrl,
         ResultURL: params.resultUrl,
-        Occasion: params.occasion.slice(0, 100),
+        Occasion: (params.occasion ?? '').slice(0, 100),
       }),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(20_000),
     });
 
-    const data = (await res.json().catch(() => ({}))) as Record<string, any>;
-    if (!res.ok || String(data.ResponseCode) !== '0') {
+    const rawText = await res.text();
+    let data: Record<string, unknown>;
+    try {
+      const parsed: unknown = rawText ? JSON.parse(rawText) : {};
+      data = isRecord(parsed) ? parsed : {};
+    } catch {
+      this.logger.error(`Non-JSON B2C response (${res.status}): ${rawText}`);
       throw new InternalServerErrorException(
-        data.errorMessage || data.ResponseDescription || 'M-Pesa B2C initiation failed.',
+        'Invalid response from M-Pesa B2C gateway.',
+      );
+    }
+
+    if (!res.ok || String(data.ResponseCode) !== '0') {
+      const errorMessage =
+        typeof data.errorMessage === 'string' ? data.errorMessage : undefined;
+      const responseDescription =
+        typeof data.ResponseDescription === 'string'
+          ? data.ResponseDescription
+          : undefined;
+      throw new InternalServerErrorException(
+        errorMessage ||
+          responseDescription ||
+          'M-Pesa B2C initiation failed.',
       );
     }
     return data as B2cPushResponse;
   }
 
   parseB2CResult(payload: unknown): ParsedB2cResult {
-    const root = (payload as any)?.Result ?? {};
-    const rawParameters = root.ResultParameters?.ResultParameter;
+    const envelope = isRecord(payload) ? payload : {};
+    const root = isRecord(envelope.Result) ? envelope.Result : {};
+    const resultParameters = isRecord(root.ResultParameters)
+      ? root.ResultParameters
+      : {};
+    const rawParameters = resultParameters.ResultParameter;
     const parameters: Record<string, unknown> = {};
-    for (const item of Array.isArray(rawParameters) ? rawParameters : []) {
-      if (item?.Key != null) parameters[String(item.Key)] = item.Value;
+    const parameterItems = Array.isArray(rawParameters)
+      ? rawParameters
+      : isRecord(rawParameters)
+        ? [rawParameters]
+        : [];
+    for (const item of parameterItems) {
+      if (isRecord(item) && item.Key != null) {
+        parameters[String(item.Key)] = item.Value;
+      }
     }
     const resultCode = Number(root.ResultCode ?? 1);
     return {
       conversationId: String(root.ConversationID ?? ''),
       originatorConversationId: String(root.OriginatorConversationID ?? ''),
-      transactionId: String(parameters.TransactionID ?? ''),
+      transactionId: String(root.TransactionID ?? parameters.TransactionID ?? ''),
       transactionAmount: Number(parameters.TransactionAmount ?? 0) || 0,
       transactionReceipt: String(parameters.TransactionReceipt ?? ''),
       resultCode,
       resultDesc: String(root.ResultDesc ?? ''),
       success: resultCode === 0,
       parameters,
+      completedAt:
+        parameters.TransactionCompletedDateTime == null
+          ? null
+          : String(parameters.TransactionCompletedDateTime),
+      receiverPublicName:
+        parameters.ReceiverPartyPublicName == null
+          ? null
+          : String(parameters.ReceiverPartyPublicName),
+      raw: payload,
     };
   }
 }

@@ -18,11 +18,16 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { TicketStkPaymentService } from '../payments/ticket-stk-payment.service';
+import { InitiateTicketStkDto } from '../payments/dto/initiate-ticket-stk.dto';
 
 @Controller('bookings')
 @UseGuards(JwtAuthGuard)
 export class BookingsController {
-  constructor(private readonly bookingsService: BookingsService) {}
+  constructor(
+    private readonly bookingsService: BookingsService,
+    private readonly ticketStkPayments: TicketStkPaymentService,
+  ) {}
 
   @Post()
   createBooking(@CurrentUser() user: any, @Body() dto: CreateBookingDto) {
@@ -102,6 +107,24 @@ export class BookingsController {
   @Get(':id/payment-info')
   getBookingPaymentInfo(@CurrentUser() user: any, @Param('id') id: string) {
     return this.bookingsService.getBookingPaymentInfo(id, user.id, user.role);
+  }
+
+  @Post(':id/stk-push')
+  initiateTicketStkPush(
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: InitiateTicketStkDto,
+  ) {
+    return this.ticketStkPayments.initiate(user.id, id, dto.phoneNumber);
+  }
+
+  @Get(':id/stk-status')
+  getTicketStkStatus(
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Query('checkoutRequestId') checkoutRequestId: string,
+  ) {
+    return this.ticketStkPayments.getStatus(user.id, id, checkoutRequestId);
   }
 
   @Get(':id')
