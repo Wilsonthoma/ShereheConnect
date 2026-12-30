@@ -228,7 +228,12 @@ export class PaymentsReconciliationController {
       const booking = await tx.booking.findFirst({
         where: bookingIdInput
           ? { id: bookingIdInput }
-          : { bookingReference: { equals: bookingRefInput, mode: 'insensitive' } },
+          : {
+              bookingReference: {
+                equals: bookingRefInput,
+                mode: 'insensitive',
+              },
+            },
         select: {
           id: true,
           bookingReference: true,
@@ -391,7 +396,10 @@ export class PaymentsReconciliationController {
         where: {
           ledgerTxId: ledgerId,
           status: {
-            in: [PaymentClaimStatus.PENDING_REVIEW, PaymentClaimStatus.VERIFIED],
+            in: [
+              PaymentClaimStatus.PENDING_REVIEW,
+              PaymentClaimStatus.VERIFIED,
+            ],
           },
         },
         data: {
@@ -432,7 +440,9 @@ export class PaymentsReconciliationController {
 
     const receiptCode = claim.ledgerTx?.receiptCode ?? claim.receiptCode;
     const billRef =
-      claim.ledgerTx?.accountRef ?? claim.booking?.bookingReference ?? undefined;
+      claim.ledgerTx?.accountRef ??
+      claim.booking?.bookingReference ??
+      undefined;
     const amountKes = claim.ledgerTx?.amountKes ?? undefined;
     const shortcode = claim.ledgerTx?.shortcode ?? undefined;
 

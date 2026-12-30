@@ -12,6 +12,7 @@ import {
   ArrowLeft,
   Building2,
   Wallet,
+  BarChart3,
   type LucideIcon,
 } from 'lucide-react';
 import { getUser, getToken, clearAuth } from '@/lib/auth';
@@ -30,6 +31,7 @@ const NAV: AdminNavItem[] = [
   { href: '/admin/organizers', label: 'KYC Requests', icon: Building2 },
   { href: '/admin/payments', label: 'Payments', icon: CreditCard },
   { href: '/admin/payouts', label: 'Payouts', icon: Wallet },
+  { href: '/admin/analytics', label: 'Analytics', icon: BarChart3 },
 ];
 
 const NotificationBellLazy = dynamic(

@@ -31,6 +31,9 @@ describe('C2bTicketPaymentService', () => {
     payment: {
       upsert: jest.fn(),
     },
+    paymentEvent: {
+      create: jest.fn().mockResolvedValue({}),
+    },
   };
 
   const prismaMock = {

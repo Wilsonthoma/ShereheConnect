@@ -62,11 +62,6 @@ export class AuthService {
       },
     });
 
-    // Log OTP to console for dev/testing
-    console.log(`\n=========================================`);
-    console.log(`🔑 Registration OTP for ${dto.email}: ${otp}`);
-    console.log(`=========================================\n`);
-
     // Try to send email — but NEVER delete the user if it fails
     try {
       await this.email.send({ to: user.email, subject: `Your ShereheConnect verification code: ${otp}`, html: `<p>Hi ${user.fullName},</p><p>Your verification code is <strong>${otp}</strong>. It expires in 10 minutes.</p>` });
@@ -227,10 +222,6 @@ export class AuthService {
         emailVerificationAttempts: { increment: 1 },
       },
     });
-
-    console.log(`\n=========================================`);
-    console.log(`🔑 New OTP for ${email}: ${otp}`);
-    console.log(`=========================================\n`);
 
     try {
       await this.email.send({ to: user.email, subject: `Your ShereheConnect verification code: ${otp}`, html: `<p>Hi ${user.fullName},</p><p>Your verification code is <strong>${otp}</strong>. It expires in 10 minutes.</p>` });

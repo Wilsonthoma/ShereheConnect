@@ -11,7 +11,11 @@ import { C2bInboundService } from './c2b-inbound.service';
 import { TicketStkPaymentService } from './ticket-stk-payment.service';
 
 @Module({
-  imports: [PrismaModule, NotificationsModule, forwardRef(() => BookingsModule)],
+  imports: [
+    PrismaModule,
+    NotificationsModule,
+    forwardRef(() => BookingsModule),
+  ],
   controllers: [PaymentsController, PaymentsReconciliationController],
   providers: [
     DarajaService,

@@ -247,12 +247,13 @@ model OrganizerProfile {
   user           User              @relation(fields: [userId], references: [id], onDelete: Cascade)
   kycReviewer    User?             @relation("KycReviewer", fields: [kycReviewedBy], references: [id])
   paymentMethods PaymentMethod[]
-  payoutMethod   PaymentMethod? @relation("OrganizerPayoutMethod", fields: [payoutMethodId], references: [id], onDelete: SetNull)
+  payoutMethod   PaymentMethod?    @relation("OrganizerPayoutMethod", fields: [payoutMethodId], references: [id], onDelete: SetNull)
   subscriptions  Subscription[]
   events         Event[]
   payouts        OrganizerPayout[]
 
   @@index([kycStatus])
+  @@index([payoutMethodId])
   @@map("organizer_profiles")
 }
 
@@ -315,7 +316,7 @@ model PaymentMethod {
   createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz
   updatedAt     DateTime          @updatedAt @map("updated_at") @db.Timestamptz
 
-  organizer OrganizerProfile @relation(fields: [organizerId], references: [id], onDelete: Cascade)
+  organizer           OrganizerProfile   @relation(fields: [organizerId], references: [id], onDelete: Cascade)
   payoutForOrganizers OrganizerProfile[] @relation("OrganizerPayoutMethod")
 
   @@index([organizerId, isActive, isDefault])

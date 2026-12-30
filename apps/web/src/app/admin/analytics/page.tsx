@@ -1,15 +1,16 @@
 'use client';
 
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import dynamic from 'next/dynamic';
 import {
   BarChart3,
   TrendingUp,
   Ticket,
   Calendar,
   RefreshCw,
+  Users,
 } from 'lucide-react';
 import { api } from '@/lib/api';
+import { getToken } from '@/lib/auth';
 import { toast } from '@/lib/toast';
 import { Button, FullPageLoader } from '@/components/ui';
 
@@ -25,6 +26,7 @@ interface AnalyticsSummaryData {
   totalRevenueKes: number;
   ticketsSold: number;
   activeEvents: number;
+  activeOrganizers: number;
   conversionRatePct?: number | null;
   topEvents?: AnalyticsEventPerformance[];
 }
@@ -72,12 +74,12 @@ interface AnalyticsOverviewSectionProps {
   summary: AnalyticsSummaryData;
 }
 
-function AnalyticsOverviewSectionImpl({ summary }: AnalyticsOverviewSectionProps) {
+function AnalyticsOverviewSection({ summary }: AnalyticsOverviewSectionProps) {
   const topEvents = summary.topEvents ?? [];
 
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <KpiCard
           icon={<TrendingUp className="w-5 h-5" />}
           label="Gross Ticket Volume"
@@ -90,8 +92,13 @@ function AnalyticsOverviewSectionImpl({ summary }: AnalyticsOverviewSectionProps
         />
         <KpiCard
           icon={<Calendar className="w-5 h-5" />}
-          label="Active Events"
+          label="Live Events"
           value={Number(summary.activeEvents || 0).toLocaleString('en-KE')}
+        />
+        <KpiCard
+          icon={<Users className="w-5 h-5" />}
+          label="Active Organizers"
+          value={Number(summary.activeOrganizers || 0).toLocaleString('en-KE')}
         />
         <KpiCard
           icon={<BarChart3 className="w-5 h-5" />}
@@ -163,30 +170,11 @@ function AnalyticsOverviewSectionImpl({ summary }: AnalyticsOverviewSectionProps
   );
 }
 
-const AnalyticsOverviewSection = dynamic(
-  () => Promise.resolve(AnalyticsOverviewSectionImpl),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="space-y-4">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {Array.from({ length: 4 }).map((_, idx) => (
-            <div
-              key={idx}
-              className="h-28 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 animate-pulse"
-            />
-          ))}
-        </div>
-        <div className="h-56 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 animate-pulse" />
-      </div>
-    ),
-  },
-);
-
 export default function AnalyticsPage() {
   const [summary, setSummary] = useState<AnalyticsSummaryData | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const loadAnalytics = useCallback(async (isRefresh = false) => {
     if (isRefresh) {
@@ -196,25 +184,23 @@ export default function AnalyticsPage() {
     }
 
     try {
-      const data = await api.get<AnalyticsSummaryData>('/organizer/analytics');
+      setError(null);
+      const data = await api.get<AnalyticsSummaryData>(
+        '/admin/analytics',
+        getToken(),
+      );
       setSummary({
         totalRevenueKes: data?.totalRevenueKes ?? 0,
         ticketsSold: data?.ticketsSold ?? 0,
         activeEvents: data?.activeEvents ?? 0,
+        activeOrganizers: data?.activeOrganizers ?? 0,
         conversionRatePct: data?.conversionRatePct ?? null,
         topEvents: Array.isArray(data?.topEvents) ? data.topEvents : [],
       });
     } catch (err: unknown) {
-      toast.error('Failed to load analytics', getErrorMessage(err));
-      setSummary((prev) =>
-        prev ?? {
-          totalRevenueKes: 0,
-          ticketsSold: 0,
-          activeEvents: 0,
-          conversionRatePct: null,
-          topEvents: [],
-        },
-      );
+      const message = getErrorMessage(err);
+      setError(message);
+      toast.error('Failed to load analytics', message);
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -237,7 +223,7 @@ export default function AnalyticsPage() {
             Analytics
           </h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Track live ticket sales, revenue performance, and event conversions.
+            Track platform-wide ticket sales, revenue, organizer activity, and booking conversion.
           </p>
         </div>
 
@@ -254,6 +240,14 @@ export default function AnalyticsPage() {
         </Button>
       </div>
 
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300"
+        >
+          Analytics could not be loaded: {error}
+        </div>
+      )}
       {summary && <AnalyticsOverviewSection summary={summary} />}
     </div>
   );

@@ -10,12 +10,14 @@ import { Button } from '@/components/ui';
 interface SuspendedNoticeCardProps {
   userName: string;
   reason: string | null;
+  isOrganizer: boolean;
   onLogout: () => void;
 }
 
 function SuspendedNoticeCardImpl({
   userName,
   reason,
+  isOrganizer,
   onLogout,
 }: SuspendedNoticeCardProps) {
   return (
@@ -46,6 +48,14 @@ function SuspendedNoticeCardImpl({
         the platform, create events, or manage your profile until this is
         resolved.
       </p>
+
+      {isOrganizer && (
+        <p className="text-sm leading-relaxed text-emerald-300 bg-emerald-950/30 border border-emerald-900/50 rounded-lg p-4 mb-6">
+          Suspension does not cancel eligible ticket-sale payouts. Confirmed,
+          unsettled earnings remain subject to the normal checks and will be
+          included in the next scheduled monthly payout cycle.
+        </p>
+      )}
 
       <div className="space-y-3">
         <a
@@ -82,11 +92,13 @@ export default function SuspendedPage() {
   const router = useRouter();
   const [userName, setUserName] = useState('');
   const [reason, setReason] = useState<string | null>(null);
+  const [isOrganizer, setIsOrganizer] = useState(false);
 
   useEffect(() => {
     const user = getUser();
     if (user) {
       setUserName(user.fullName);
+      setIsOrganizer(user.role === 'ORGANIZER');
       if (user.suspensionReason) setReason(user.suspensionReason);
     }
   }, []);
@@ -101,6 +113,7 @@ export default function SuspendedPage() {
       <SuspendedNoticeCard
         userName={userName}
         reason={reason}
+        isOrganizer={isOrganizer}
         onLogout={handleLogout}
       />
     </div>

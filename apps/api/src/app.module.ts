@@ -16,10 +16,24 @@ import { OrganizerModule } from './organizer/organizer.module';
 import { PaymentsModule } from './payments/payments.module';
 import { BookingsModule } from './bookings/bookings.module';
 import { PayoutsModule } from './payouts/payouts.module';
+import { AdminAnalyticsModule } from './admin/analytics/admin-analytics.module';
 
 @Module({
   imports: [
-    ConfigModule.forRoot({ isGlobal: true }),
+    ConfigModule.forRoot({
+      isGlobal: true,
+      validate: (config) => {
+        if (
+          config.NODE_ENV === 'production' &&
+          !config.MPESA_CALLBACK_SECRET?.trim()
+        ) {
+          throw new Error(
+            'MPESA_CALLBACK_SECRET is required in production.',
+          );
+        }
+        return config;
+      },
+    }),
     ScheduleModule.forRoot(),
     ThrottlerModule.forRoot([
       {
@@ -39,6 +53,7 @@ import { PayoutsModule } from './payouts/payouts.module';
     PaymentsModule,
     BookingsModule,
     PayoutsModule,
+    AdminAnalyticsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

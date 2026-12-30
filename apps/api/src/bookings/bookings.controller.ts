@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -73,11 +74,7 @@ export class BookingsController {
     @Param('id') id: string,
     @Param('attemptId') attemptId: string,
   ) {
-    return this.bookingsService.getVerificationAttempt(
-      id,
-      attemptId,
-      user.id,
-    );
+    return this.bookingsService.getVerificationAttempt(id, attemptId, user.id);
   }
 
   /**
@@ -124,6 +121,9 @@ export class BookingsController {
     @Param('id') id: string,
     @Query('checkoutRequestId') checkoutRequestId: string,
   ) {
+    if (!checkoutRequestId?.trim()) {
+      throw new BadRequestException('checkoutRequestId is required.');
+    }
     return this.ticketStkPayments.getStatus(user.id, id, checkoutRequestId);
   }
 

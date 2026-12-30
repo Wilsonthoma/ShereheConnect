@@ -1,20 +1,11 @@
 import { api } from './api';
 import { getToken } from './auth';
-import {
-  isValidKenyanMpesaPhone,
-  normalizeKenyanPhone,
-  SubscriptionPlanCode,
-} from './paymentsApi';
+import { isValidKenyanMpesaPhone, normalizeKenyanPhone, SubscriptionPlanCode } from './paymentsApi';
 
 export { isValidKenyanMpesaPhone, normalizeKenyanPhone };
 
 export type OrganizerType = 'INDIVIDUAL' | 'BUSINESS' | 'NGO';
-export type KycStatus =
-  | 'NOT_SUBMITTED'
-  | 'PENDING'
-  | 'VERIFIED'
-  | 'REJECTED'
-  | 'NEEDS_REVISION';
+export type KycStatus = 'NOT_SUBMITTED' | 'PENDING' | 'VERIFIED' | 'REJECTED' | 'NEEDS_REVISION';
 export type PaymentMethodType = 'PAYBILL' | 'TILL' | 'POCHI' | 'SEND_MONEY';
 export type KycDocType = 'BUSINESS_PERMIT' | 'NATIONAL_ID' | 'OTHER';
 
@@ -55,7 +46,8 @@ export interface OrganizerProfile {
   completedEvents: number;
   disputeCount: number;
   payoutPhone?: string | null;
-  payoutMethod?: string | null;
+  payoutMethodId?: string | null;
+  payoutMethodCode?: string | null;
   createdAt: string;
   updatedAt: string;
   submitted: boolean;
@@ -130,14 +122,12 @@ function token(): string | null {
 }
 
 export const organizerApi = {
-  getProfile: () =>
-    api.get<OrganizerProfile>('/organizer/profile', token()),
+  getProfile: () => api.get<OrganizerProfile>('/organizer/profile', token()),
 
   getVerificationStatus: () =>
     api.get<{ kycStatus: KycStatus }>('/organizer/profile/status', token()),
 
-  getSubscription: () =>
-    api.get<SubscriptionOverview>('/organizer/subscription', token()),
+  getSubscription: () => api.get<SubscriptionOverview>('/organizer/subscription', token()),
 
   submitProfile: (dto: SubmitProfileInput) =>
     api.post<OrganizerProfile>('/organizer/profile/submit', dto, token()),
@@ -149,10 +139,7 @@ export const organizerApi = {
     api.post<OrganizerPaymentMethod>('/organizer/payment-methods', dto, token()),
 
   deletePaymentMethod: (id: string) =>
-    api.delete<{ success: boolean }>(
-      `/organizer/payment-methods/${id}`,
-      token(),
-    ),
+    api.delete<{ success: boolean }>(`/organizer/payment-methods/${id}`, token()),
 
   initiateSubscriptionStkPush: (dto: InitiateSubscriptionStkPushInput) =>
     api.post<InitiateSubscriptionStkPushResponse>(

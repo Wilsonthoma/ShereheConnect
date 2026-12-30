@@ -8,7 +8,7 @@ import { randomUUID } from 'crypto';
 
 export interface StkPushResponse {
   MerchantRequestID: string;
-  CheckoutRequestID: string;  
+  CheckoutRequestID: string;
   ResponseCode: string;
   ResponseDescription: string;
   CustomerMessage: string;
@@ -78,7 +78,7 @@ export class DarajaService {
   private async fetchAccessToken(): Promise<string> {
     const consumerKey = this.config.getOrThrow<string>('MPESA_CONSUMER_KEY');
     const consumerSecret = this.config.getOrThrow<string>(
-      'MPESA_CONSUMER_SECRET', 
+      'MPESA_CONSUMER_SECRET',
     );
     const auth = Buffer.from(`${consumerKey}:${consumerSecret}`).toString(
       'base64',
@@ -139,35 +139,32 @@ export class DarajaService {
     const callbackUrl = this.config.getOrThrow<string>('MPESA_CALLBACK_URL');
 
     const timestamp = this.getTimestamp();
-    const password = Buffer.from(
-      `${shortCode}${passkey}${timestamp}`,
-    ).toString('base64');
+    const password = Buffer.from(`${shortCode}${passkey}${timestamp}`).toString(
+      'base64',
+    );
     const msisdn = this.formatMsisdn(params.phoneNumber);
 
-    const res = await fetch(
-      `${this.baseUrl}/mpesa/stkpush/v1/processrequest`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          BusinessShortCode: shortCode,
-          Password: password,
-          Timestamp: timestamp,
-          TransactionType: 'CustomerPayBillOnline',
-          Amount: Math.round(params.amountKes),
-          PartyA: msisdn,
-          PartyB: shortCode,
-          PhoneNumber: msisdn,
-          CallBackURL: callbackUrl,
-          AccountReference: params.accountReference.slice(0, 12),
-          TransactionDesc: params.transactionDesc.slice(0, 13),
-        }),
-        signal: AbortSignal.timeout(15_000),
+    const res = await fetch(`${this.baseUrl}/mpesa/stkpush/v1/processrequest`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
       },
-    );
+      body: JSON.stringify({
+        BusinessShortCode: shortCode,
+        Password: password,
+        Timestamp: timestamp,
+        TransactionType: 'CustomerPayBillOnline',
+        Amount: Math.round(params.amountKes),
+        PartyA: msisdn,
+        PartyB: shortCode,
+        PhoneNumber: msisdn,
+        CallBackURL: callbackUrl,
+        AccountReference: params.accountReference.slice(0, 12),
+        TransactionDesc: params.transactionDesc.slice(0, 13),
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
 
     const rawText = await res.text();
     let data: Record<string, any> = {};
@@ -202,25 +199,30 @@ export class DarajaService {
   }): Promise<B2cPushResponse> {
     const token = await this.getAccessToken();
     const originatorConversationId = randomUUID();
+    const requestBody: Record<string, string | number> = {
+      OriginatorConversationID: originatorConversationId,
+      InitiatorName: this.config.getOrThrow<string>('MPESA_B2C_INITIATOR_NAME'),
+      SecurityCredential: this.config.getOrThrow<string>(
+        'MPESA_B2C_SECURITY_CREDENTIAL',
+      ),
+      CommandID: 'BusinessPayment',
+      Amount: Math.round(params.amountKes),
+      PartyA: this.config.getOrThrow<string>('MPESA_SHORTCODE'),
+      PartyB: this.formatMsisdn(params.phoneNumber),
+      Remarks: params.remarks.slice(0, 100),
+      QueueTimeOutURL: params.timeoutUrl,
+      ResultURL: params.resultUrl,
+    };
+    if (params.occasion) {
+      requestBody.Occasion = params.occasion.slice(0, 100);
+    }
     const res = await fetch(`${this.baseUrl}/mpesa/b2c/v3/paymentrequest`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        OriginatorConversationID: originatorConversationId,
-        InitiatorName: this.config.getOrThrow<string>('MPESA_B2C_INITIATOR_NAME'),
-        SecurityCredential: this.config.getOrThrow<string>('MPESA_B2C_SECURITY_CREDENTIAL'),
-        CommandID: 'BusinessPayment',
-        Amount: Math.round(params.amountKes),
-        PartyA: this.config.getOrThrow<string>('MPESA_SHORTCODE'),
-        PartyB: this.formatMsisdn(params.phoneNumber),
-        Remarks: params.remarks.slice(0, 100),
-        QueueTimeOutURL: params.timeoutUrl,
-        ResultURL: params.resultUrl,
-        Occasion: (params.occasion ?? '').slice(0, 100),
-      }),
+      body: JSON.stringify(requestBody),
       signal: AbortSignal.timeout(20_000),
     });
 
@@ -244,12 +246,25 @@ export class DarajaService {
           ? data.ResponseDescription
           : undefined;
       throw new InternalServerErrorException(
-        errorMessage ||
-          responseDescription ||
-          'M-Pesa B2C initiation failed.',
+        errorMessage || responseDescription || 'M-Pesa B2C initiation failed.',
       );
     }
-    return data as B2cPushResponse;
+    if (
+      typeof data.ConversationID !== 'string' ||
+      typeof data.OriginatorConversationID !== 'string' ||
+      typeof data.ResponseCode !== 'string' ||
+      typeof data.ResponseDescription !== 'string'
+    ) {
+      throw new InternalServerErrorException(
+        'M-Pesa B2C response is missing conversation details.',
+      );
+    }
+    return {
+      ConversationID: data.ConversationID,
+      OriginatorConversationID: data.OriginatorConversationID,
+      ResponseCode: data.ResponseCode,
+      ResponseDescription: data.ResponseDescription,
+    };
   }
 
   parseB2CResult(payload: unknown): ParsedB2cResult {
@@ -274,7 +289,9 @@ export class DarajaService {
     return {
       conversationId: String(root.ConversationID ?? ''),
       originatorConversationId: String(root.OriginatorConversationID ?? ''),
-      transactionId: String(root.TransactionID ?? parameters.TransactionID ?? ''),
+      transactionId: String(
+        root.TransactionID ?? parameters.TransactionID ?? '',
+      ),
       transactionAmount: Number(parameters.TransactionAmount ?? 0) || 0,
       transactionReceipt: String(parameters.TransactionReceipt ?? ''),
       resultCode,

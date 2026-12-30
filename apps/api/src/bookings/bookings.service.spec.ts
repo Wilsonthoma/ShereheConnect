@@ -11,9 +11,11 @@ import { NotificationsService } from '../notifications/notifications.service';
 
 describe('BookingsService', () => {
   let service: BookingsService;
+  const originalLegacySmsSetting = process.env.ALLOW_LEGACY_SMS_VERIFY;
 
   const prismaMock = {
     booking: {
+      findFirst: jest.fn(),
       findUnique: jest.fn(),
       update: jest.fn(),
       updateMany: jest.fn(),
@@ -28,6 +30,13 @@ describe('BookingsService', () => {
     },
     payment: {
       upsert: jest.fn(),
+    },
+    paymentEvent: {
+      create: jest.fn(),
+    },
+    paymentVerificationAttempt: {
+      create: jest.fn(),
+      findUnique: jest.fn(),
     },
     eTicket: {
       createMany: jest.fn(),
@@ -44,7 +53,15 @@ describe('BookingsService', () => {
   };
 
   beforeEach(async () => {
-    jest.clearAllMocks();
+    jest.resetAllMocks();
+    process.env.ALLOW_LEGACY_SMS_VERIFY = 'true';
+    prismaMock.booking.findFirst.mockResolvedValue(null);
+    prismaMock.paymentEvent.create.mockResolvedValue({});
+    prismaMock.paymentVerificationAttempt.create.mockResolvedValue({
+      id: 'attempt-1',
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    prismaMock.paymentVerificationAttempt.findUnique.mockResolvedValue(null);
 
     prismaMock.$transaction.mockImplementation(async (cb: any) =>
       cb(prismaMock),
@@ -59,6 +76,14 @@ describe('BookingsService', () => {
     }).compile();
 
     service = module.get<BookingsService>(BookingsService);
+  });
+
+  afterAll(() => {
+    if (originalLegacySmsSetting === undefined) {
+      delete process.env.ALLOW_LEGACY_SMS_VERIFY;
+    } else {
+      process.env.ALLOW_LEGACY_SMS_VERIFY = originalLegacySmsSetting;
+    }
   });
 
   it('should be defined', () => {
@@ -190,27 +215,35 @@ describe('BookingsService', () => {
       'QA12BC34DE Confirmed. Ksh1,000.00 paid to Paybill 400200. Account SHC-1234.',
     );
 
-    expect(res.status).toBe(BookingStatus.PENDING_VERIFICATION);
+    expect(res.status).toBe('PENDING');
     expect(prismaMock.booking.update).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           status: BookingStatus.PENDING_VERIFICATION,
-          claimedReceiptCode: 'QA12BC34DE',
         }),
       }),
     );
   });
 
   it('rejects reuse when ledger receipt is already claimed by another booking', async () => {
-    prismaMock.booking.findUnique.mockResolvedValueOnce({
-      id: 'b-2',
-      attendeeId: 'u-2',
-      bookingReference: 'SHC-9999',
-      totalAmountKes: 1000,
-      status: BookingStatus.PENDING,
-      claimedReceiptCode: null,
-      event: { organizer: { paymentMethods: [] } },
-    });
+    prismaMock.booking.findUnique
+      .mockResolvedValueOnce({
+        id: 'b-2',
+        attendeeId: 'u-2',
+        bookingReference: 'SHC-9999',
+        totalAmountKes: 1000,
+        status: BookingStatus.PENDING,
+        claimedReceiptCode: null,
+        event: { organizer: { paymentMethods: [] } },
+      })
+      .mockResolvedValueOnce({
+        id: 'b-2',
+        bookingReference: 'SHC-9999',
+        totalAmountKes: 1000,
+        status: BookingStatus.PENDING,
+        claimedReceiptCode: null,
+        event: { organizer: { paymentMethods: [] } },
+      });
     prismaMock.paymentClaim.findFirst.mockResolvedValueOnce(null);
     prismaMock.mpesaLedgerTransaction.findUnique.mockResolvedValueOnce({
       id: 'l-1',

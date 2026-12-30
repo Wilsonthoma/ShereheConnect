@@ -2,7 +2,6 @@ import {
   Body,
   Controller,
   Get,
-  Headers,
   NotFoundException,
   Param,
   Patch,
@@ -107,10 +106,11 @@ export class PayoutsController {
   @Roles('ADMIN')
   @Post('admin/payouts/:id/mark-manual-paid')
   markManualPaid(
+    @Req() req: AuthenticatedRequest,
     @Param('id') id: string,
     @Body() body: MarkManualPayoutDto,
   ) {
-    return this.payouts.markManualPaid(id, body.reference);
+    return this.payouts.markManualPaid(req.user.id, id, body.reference);
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -127,27 +127,19 @@ export class PayoutsController {
     return this.payouts.listSettings();
   }
 
-  @Post('payments/b2c/callback')
+  @Post('payments/b2c/callback/:callbackSecret')
   b2cCallback(
-    @Headers('x-mpesa-callback-secret') secretHeader: string | undefined,
-    @Query('token') queryToken: string | undefined,
+    @Param('callbackSecret') callbackSecret: string,
     @Body() payload: unknown,
   ) {
-    return this.payouts.handleB2cCallback(
-      payload,
-      (secretHeader || queryToken || '').trim() || undefined,
-    );
+    return this.payouts.handleB2cCallback(payload, callbackSecret);
   }
 
-  @Post('payments/b2c/timeout')
+  @Post('payments/b2c/timeout/:callbackSecret')
   b2cTimeout(
-    @Headers('x-mpesa-callback-secret') secretHeader: string | undefined,
-    @Query('token') queryToken: string | undefined,
+    @Param('callbackSecret') callbackSecret: string,
     @Body() payload: unknown,
   ) {
-    return this.payouts.handleB2cTimeout(
-      payload,
-      (secretHeader || queryToken || '').trim() || undefined,
-    );
+    return this.payouts.handleB2cTimeout(payload, callbackSecret);
   }
 }

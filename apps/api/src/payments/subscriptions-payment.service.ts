@@ -5,10 +5,8 @@ import {
   Injectable,
   Logger,
   NotFoundException,
-  UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { timingSafeEqual } from 'crypto';
 import {
   BillingInterval,
   KycStatus,
@@ -20,6 +18,7 @@ import {
   SubscriptionStatus,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { assertMpesaCallbackSecret } from '../common/mpesa-callback-auth';
 import { NotificationsService } from '../notifications/notifications.service';
 import { DarajaService } from './daraja.service';
 import { InitiateSubscriptionDto } from './dto/initiate-subscription.dto';
@@ -44,18 +43,10 @@ export class SubscriptionsPaymentService {
   ) {}
 
   private assertCallbackSecret(callbackSecret?: string): void {
-    const expectedSecret = this.config.get<string>('MPESA_CALLBACK_SECRET');
-    if (!expectedSecret) return;
-
-    const actual = Buffer.from(callbackSecret ?? '', 'utf8');
-    const expected = Buffer.from(expectedSecret, 'utf8');
-    if (
-      actual.length !== expected.length ||
-      !timingSafeEqual(actual, expected)
-    ) {
-      this.logger.warn('Rejected M-Pesa callback with invalid secret token.');
-      throw new UnauthorizedException('Invalid callback signature.');
-    }
+    assertMpesaCallbackSecret(
+      this.config.get<string>('MPESA_CALLBACK_SECRET'),
+      callbackSecret,
+    );
   }
 
   private extractInitMeta(raw: unknown): StkInitMeta {
@@ -213,10 +204,16 @@ export class SubscriptionsPaymentService {
       return { ResultCode: 0, ResultDesc: 'Accepted (untracked request)' };
     }
     if (payment.paymentType === PaymentType.TICKET_PAYMENT) {
-      return this.ticketStkPayments.handleStkCallback(payload, checkoutRequestId);
+      return this.ticketStkPayments.handleStkCallback(
+        payload,
+        checkoutRequestId,
+      );
     }
     if (payment.paymentType !== PaymentType.SUBSCRIPTION_PAYMENT) {
-      return { ResultCode: 0, ResultDesc: 'Accepted (unsupported payment type)' };
+      return {
+        ResultCode: 0,
+        ResultDesc: 'Accepted (unsupported payment type)',
+      };
     }
     if (
       payment.status === PaymentStatus.SUCCESS ||
@@ -494,6 +491,86 @@ export class SubscriptionsPaymentService {
           include: { plan: { select: { code: true, name: true } } },
         },
       },
+    });
+  }
+
+  async grantSubscription(
+    adminUserId: string,
+    organizerUserId: string,
+    planCode: string,
+    months: number,
+  ) {
+    if (!Number.isInteger(months) || months < 1 || months > 36) {
+      throw new BadRequestException(
+        'Subscription duration must be 1–36 months.',
+      );
+    }
+    const organizer = await this.prisma.organizerProfile.findUnique({
+      where: { userId: organizerUserId },
+      select: { id: true, businessName: true },
+    });
+    if (!organizer) throw new NotFoundException('Organizer profile not found.');
+    const plan = await this.prisma.subscriptionPlan.findUnique({
+      where: { code: planCode },
+    });
+    if (!plan) throw new NotFoundException('Subscription plan not found.');
+
+    const now = new Date();
+    const periodEnd = new Date(now);
+    periodEnd.setMonth(periodEnd.getMonth() + months);
+    return this.prisma.$transaction(async (tx) => {
+      await tx.subscription.updateMany({
+        where: {
+          organizerId: organizer.id,
+          status: SubscriptionStatus.ACTIVE,
+        },
+        data: {
+          status: SubscriptionStatus.CANCELLED,
+          cancelledAt: now,
+        },
+      });
+      const subscription = await tx.subscription.create({
+        data: {
+          organizerId: organizer.id,
+          planId: plan.id,
+          status: SubscriptionStatus.ACTIVE,
+          currentPeriodStart: now,
+          currentPeriodEnd: periodEnd,
+          gracePeriodEnd: new Date(
+            periodEnd.getTime() + 3 * 24 * 60 * 60 * 1000,
+          ),
+        },
+        include: { plan: true },
+      });
+      await tx.auditLog.create({
+        data: {
+          userId: adminUserId,
+          action: 'SUBSCRIPTION_GRANTED',
+          entityType: 'Subscription',
+          entityId: subscription.id,
+          changes: {
+            organizerUserId,
+            organizerName: organizer.businessName,
+            planCode: plan.code,
+            months,
+          },
+        },
+      });
+      await tx.paymentEvent.create({
+        data: {
+          eventType: 'SUBSCRIPTION_GRANTED',
+          actorId: adminUserId,
+          actorRole: 'ADMIN',
+          source: 'ADMIN',
+          metadata: {
+            subscriptionId: subscription.id,
+            organizerId: organizer.id,
+            planCode: plan.code,
+            months,
+          },
+        },
+      });
+      return subscription;
     });
   }
 

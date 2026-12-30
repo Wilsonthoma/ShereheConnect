@@ -2,11 +2,7 @@ import { api } from '@/lib/api';
 import { getToken } from '@/lib/auth';
 
 export type PayoutStatus =
-  | 'PENDING'
-  | 'PROCESSING'
-  | 'COMPLETED'
-  | 'FAILED'
-  | 'REVERSED';
+  'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'REVERSED' | 'MANUAL_REQUIRED';
 
 export interface OrganizerPayout {
   id: string;
@@ -17,7 +13,7 @@ export interface OrganizerPayout {
   feeKes: number;
   netKes: number;
   feeRateBps: number;
-  mpesaPhone: string;
+  mpesaPhone: string | null;
   b2cReceipt: string | null;
   status: PayoutStatus;
   failureReason: string | null;
@@ -30,7 +26,10 @@ export interface OrganizerPayout {
 export interface PendingSettlementSummary {
   unsettledCount: number;
   unsettledGrossKes: number;
-  nextEligibleAt: string | null;
+  feeRateBps: number;
+  estimatedFeeKes: number;
+  estimatedNetKes: number;
+  nextPayoutAt: string;
 }
 
 export interface PlatformSetting {
@@ -51,8 +50,7 @@ export const payoutsApi = {
   listMyPayouts: (filter?: { status?: PayoutStatus }) =>
     api.get<OrganizerPayout[]>(`/payouts/me${statusQuery(filter?.status)}`, token()),
 
-  getMyPayoutSummary: () =>
-    api.get<PendingSettlementSummary>('/payouts/me/summary', token()),
+  getMyPayoutSummary: () => api.get<PendingSettlementSummary>('/payouts/me/summary', token()),
 
   getPayoutDetail: (id: string) =>
     api.get<OrganizerPayout & { bookings: unknown[]; ledger: unknown[] }>(
@@ -60,8 +58,8 @@ export const payoutsApi = {
       token(),
     ),
 
-  updatePayoutPhone: (phone: string) =>
-    api.patch('/payouts/me/phone', { phone }, token()),
+  updatePayoutMethod: (paymentMethodId: string | null) =>
+    api.patch('/payouts/me/payment-method', { paymentMethodId }, token()),
 
   listAllPayouts: (filter?: { status?: PayoutStatus }) =>
     api.get<OrganizerPayout[]>(`/admin/payouts${statusQuery(filter?.status)}`, token()),
@@ -74,9 +72,12 @@ export const payoutsApi = {
     ),
 
   retryPayout: (id: string) =>
+    api.post<OrganizerPayout>(`/admin/payouts/${encodeURIComponent(id)}/retry`, {}, token()),
+
+  markManualPaid: (id: string, reference?: string) =>
     api.post<OrganizerPayout>(
-      `/admin/payouts/${encodeURIComponent(id)}/retry`,
-      {},
+      `/admin/payouts/${encodeURIComponent(id)}/mark-manual-paid`,
+      { reference },
       token(),
     ),
 

@@ -4,19 +4,18 @@ import {
   Injectable,
   Logger,
   NotFoundException,
-  UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
 import {
-  PaymentEvent,
   PaymentMethodType,
   PayoutStatus,
   Prisma,
   SubscriptionStatus,
 } from '@prisma/client';
-import { randomUUID, timingSafeEqual } from 'crypto';
+import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { assertMpesaCallbackSecret } from '../common/mpesa-callback-auth';
 import { NotificationsService } from '../notifications/notifications.service';
 import { DarajaService } from '../payments/daraja.service';
 import { PayoutFilterDto } from './dto/payout-filter.dto';
@@ -54,6 +53,15 @@ function getNextPayoutAt(now: Date): Date {
     : new Date(Date.UTC(year, month + 1, 1, 2) - 3 * 60 * 60 * 1000);
 }
 
+function isPhonePayoutMethod(
+  methodType: PaymentMethodType,
+): methodType is 'POCHI' | 'SEND_MONEY' {
+  return (
+    methodType === PaymentMethodType.POCHI ||
+    methodType === PaymentMethodType.SEND_MONEY
+  );
+}
+
 @Injectable()
 export class PayoutService {
   private readonly logger = new Logger(PayoutService.name);
@@ -84,12 +92,11 @@ export class PayoutService {
     }
     const numericValue = Number(value);
     if (!Number.isInteger(numericValue) || numericValue < 0) {
-      throw new BadRequestException('Payout settings must be non-negative integers.');
+      throw new BadRequestException(
+        'Payout settings must be non-negative integers.',
+      );
     }
-    if (
-      key.includes('commission') &&
-      numericValue > 10_000
-    ) {
+    if (key.includes('commission') && numericValue > 10_000) {
       throw new BadRequestException('Commission cannot exceed 100%.');
     }
     if (key === MINIMUM_PAYOUT_KEY || key === MAXIMUM_PAYOUT_KEY) {
@@ -226,7 +233,9 @@ export class PayoutService {
           this.getNumberSetting(MAXIMUM_PAYOUT_KEY, 250_000),
         ]);
       if (minimumKes > maximumKes) {
-        throw new Error('Configured payout minimum exceeds the payout maximum.');
+        throw new Error(
+          'Configured payout minimum exceeds the payout maximum.',
+        );
       }
 
       const bookings = await this.prisma.booking.findMany({
@@ -245,10 +254,7 @@ export class PayoutService {
       const groups = new Map<string, typeof bookings>();
       for (const booking of bookings) {
         const organizerId = booking.event.organizerId;
-        groups.set(organizerId, [
-          ...(groups.get(organizerId) ?? []),
-          booking,
-        ]);
+        groups.set(organizerId, [...(groups.get(organizerId) ?? []), booking]);
       }
 
       let processed = 0;
@@ -419,17 +425,11 @@ export class PayoutService {
   }): string | null {
     const candidates = [
       organizer.payoutMethod?.isActive &&
-      [PaymentMethodType.POCHI, PaymentMethodType.SEND_MONEY].includes(
-        organizer.payoutMethod.methodType,
-      )
+      isPhonePayoutMethod(organizer.payoutMethod.methodType)
         ? organizer.payoutMethod.phoneNumber
         : null,
       ...organizer.paymentMethods
-        .filter((method) =>
-          [PaymentMethodType.POCHI, PaymentMethodType.SEND_MONEY].includes(
-            method.methodType,
-          ),
-        )
+        .filter((method) => isPhonePayoutMethod(method.methodType))
         .map((method) => method.phoneNumber),
       organizer.payoutPhone,
       organizer.user.phone,
@@ -505,19 +505,11 @@ export class PayoutService {
     await this.prisma.paymentEvent.create({ data });
   }
 
-  private async assertCallbackSecret(callbackSecret?: string): Promise<void> {
-    const expectedSecret = this.config
-      .get<string>('MPESA_CALLBACK_SECRET')
-      ?.trim();
-    if (!expectedSecret) return;
-    const actual = Buffer.from(callbackSecret?.trim() ?? '', 'utf8');
-    const expected = Buffer.from(expectedSecret, 'utf8');
-    if (
-      actual.length !== expected.length ||
-      !timingSafeEqual(actual, expected)
-    ) {
-      throw new UnauthorizedException('Invalid callback signature.');
-    }
+  private assertCallbackSecret(callbackSecret?: string): void {
+    assertMpesaCallbackSecret(
+      this.config.get<string>('MPESA_CALLBACK_SECRET'),
+      callbackSecret,
+    );
   }
 
   private async revertPayout(payoutId: string, reason: string): Promise<void> {
@@ -543,16 +535,19 @@ export class PayoutService {
   }
 
   async handleB2cCallback(payload: unknown, callbackSecret?: string) {
-    await this.assertCallbackSecret(callbackSecret);
+    this.assertCallbackSecret(callbackSecret);
     const parsed = this.daraja.parseB2CResult(payload);
     if (!parsed.conversationId) {
-      throw new BadRequestException('B2C result is missing its conversation ID.');
+      throw new BadRequestException(
+        'B2C result is missing its conversation ID.',
+      );
     }
     const payout = await this.prisma.organizerPayout.findFirst({
       where: { b2cConversationId: parsed.conversationId },
       include: { organizer: { select: { userId: true } } },
     });
-    if (!payout) return { ResultCode: 0, ResultDesc: 'Accepted (untracked payout)' };
+    if (!payout)
+      return { ResultCode: 0, ResultDesc: 'Accepted (untracked payout)' };
     if (
       payout.status === PayoutStatus.COMPLETED ||
       payout.status === PayoutStatus.FAILED
@@ -580,7 +575,8 @@ export class PayoutService {
         await this.logEvent({
           eventType: 'PAYOUT_COMPLETED',
           source: 'B2C_PAYOUT',
-          receiptCode: parsed.transactionReceipt || parsed.transactionId || null,
+          receiptCode:
+            parsed.transactionReceipt || parsed.transactionId || null,
           amountKes: payout.netKes,
           metadata: {
             organizerId: payout.organizerId,
@@ -601,11 +597,16 @@ export class PayoutService {
             },
           })
           .catch((error: unknown) =>
-            this.logger.warn(`Could not notify payout recipient: ${String(error)}`),
+            this.logger.warn(
+              `Could not notify payout recipient: ${String(error)}`,
+            ),
           );
       }
     } else {
-      await this.revertPayout(payout.id, parsed.resultDesc || 'B2C payout failed');
+      await this.revertPayout(
+        payout.id,
+        parsed.resultDesc || 'B2C payout failed',
+      );
       await this.notifications
         .create({
           userId: payout.organizer.userId,
@@ -615,17 +616,21 @@ export class PayoutService {
           metadata: { payoutId: payout.id },
         })
         .catch((error: unknown) =>
-          this.logger.warn(`Could not notify payout recipient: ${String(error)}`),
+          this.logger.warn(
+            `Could not notify payout recipient: ${String(error)}`,
+          ),
         );
     }
     return { ResultCode: 0, ResultDesc: 'Accepted' };
   }
 
   async handleB2cTimeout(payload: unknown, callbackSecret?: string) {
-    await this.assertCallbackSecret(callbackSecret);
+    this.assertCallbackSecret(callbackSecret);
     const parsed = this.daraja.parseB2CResult(payload);
     if (!parsed.conversationId) {
-      throw new BadRequestException('B2C timeout is missing its conversation ID.');
+      throw new BadRequestException(
+        'B2C timeout is missing its conversation ID.',
+      );
     }
     const payout = await this.prisma.organizerPayout.findFirst({
       where: { b2cConversationId: parsed.conversationId },
@@ -651,7 +656,9 @@ export class PayoutService {
           metadata: { payoutId: payout.id },
         })
         .catch((error: unknown) =>
-          this.logger.warn(`Could not notify payout recipient: ${String(error)}`),
+          this.logger.warn(
+            `Could not notify payout recipient: ${String(error)}`,
+          ),
         );
     }
     return { ResultCode: 0, ResultDesc: 'Accepted' };
@@ -745,7 +752,9 @@ export class PayoutService {
         ...(filter.organizerId ? { organizerId: filter.organizerId } : {}),
       },
       include: {
-        organizer: { select: { id: true, businessName: true, payoutPhone: true } },
+        organizer: {
+          select: { id: true, businessName: true, payoutPhone: true },
+        },
         _count: { select: { bookings: true } },
       },
       orderBy: { createdAt: 'desc' },
@@ -754,19 +763,27 @@ export class PayoutService {
     });
   }
 
-  async updatePayoutMethod(organizerId: string, paymentMethodId: string | null) {
+  async updatePayoutMethod(
+    organizerId: string,
+    paymentMethodId: string | null,
+  ) {
     if (paymentMethodId) {
       const method = await this.prisma.paymentMethod.findFirst({
         where: {
           id: paymentMethodId,
           organizerId,
           isActive: true,
-          methodType: { in: [PaymentMethodType.POCHI, PaymentMethodType.SEND_MONEY] },
+          methodType: {
+            in: [PaymentMethodType.POCHI, PaymentMethodType.SEND_MONEY],
+          },
           phoneNumber: { not: null },
         },
-        select: { id: true },
+        select: { id: true, phoneNumber: true },
       });
-      if (!method) {
+      if (
+        !method?.phoneNumber ||
+        !/^(?:\+?254|0)(?:7|1)\d{8}$/.test(method.phoneNumber.trim())
+      ) {
         throw new BadRequestException(
           'Choose an active M-Pesa phone payout method with a phone number.',
         );
@@ -834,7 +851,11 @@ export class PayoutService {
     });
   }
 
-  async markManualPaid(payoutId: string, reference?: string) {
+  async markManualPaid(
+    adminUserId: string,
+    payoutId: string,
+    reference?: string,
+  ) {
     const payout = await this.prisma.organizerPayout.findUnique({
       where: { id: payoutId },
     });
@@ -844,7 +865,7 @@ export class PayoutService {
         'Only payouts requiring manual processing can be marked paid.',
       );
     }
-    return this.prisma.$transaction(async (tx) => {
+    const completed = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.organizerPayout.updateMany({
         where: { id: payoutId, status: PayoutStatus.MANUAL_REQUIRED },
         data: {
@@ -859,13 +880,44 @@ export class PayoutService {
       await tx.paymentEvent.create({
         data: {
           eventType: 'PAYOUT_MANUALLY_COMPLETED',
+          actorId: adminUserId,
+          actorRole: 'ADMIN',
           source: 'ADMIN',
           receiptCode: reference?.trim() || null,
           amountKes: payout.netKes,
           metadata: { payoutId, organizerId: payout.organizerId },
         },
       });
+      await tx.auditLog.create({
+        data: {
+          userId: adminUserId,
+          action: 'PAYOUT_MANUALLY_COMPLETED',
+          entityType: 'OrganizerPayout',
+          entityId: payoutId,
+          changes: { reference: reference?.trim() || null, netKes: payout.netKes },
+        },
+      });
       return tx.organizerPayout.findUniqueOrThrow({ where: { id: payoutId } });
     });
+    const organizer = await this.prisma.organizerProfile.findUnique({
+      where: { id: payout.organizerId },
+      select: { userId: true },
+    });
+    if (organizer) {
+      await this.notifications
+        .create({
+          userId: organizer.userId,
+          title: 'Payout completed',
+          message: `Your manual payout of KES ${payout.netKes} has been recorded.`,
+          type: 'PAYOUT_COMPLETED',
+          metadata: { payoutId, reference: reference?.trim() || null },
+        })
+        .catch((error: unknown) =>
+          this.logger.warn(
+            `Could not notify payout recipient: ${String(error)}`,
+          ),
+        );
+    }
+    return completed;
   }
 }

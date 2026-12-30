@@ -205,7 +205,7 @@ export class AdminOrganizersService {
     await this.notifications.create({
       userId: profile.userId,
       title: 'Account Suspended',
-      message: `Your organizer account has been suspended. Reason: ${reason}`,
+      message: `Your organizer account has been suspended. Reason: ${reason}. Eligible confirmed ticket-sale earnings remain subject to the normal checks and will be included in the next scheduled monthly payout cycle.`,
       type: 'ACCOUNT_SUSPENDED',
       metadata: { organizerId: id },
     });

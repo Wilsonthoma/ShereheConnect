@@ -35,6 +35,14 @@ export interface PaymentStatusResponse {
 
 // --- API Functions ---
 export const paymentsApi = {
+  grantOrganizerSubscription: async (data: {
+    organizerUserId: string;
+    planCode: string;
+    months: number;
+  }): Promise<unknown> => {
+    return api.post<unknown>('/payments/subscriptions/admin/grant', data, getToken());
+  },
+
   initiateSubscriptionStkPush: async (
     data: InitiateSubscriptionStkPush,
   ): Promise<StkPushResponse> => {
@@ -48,9 +56,7 @@ export const paymentsApi = {
     );
   },
 
-  checkPaymentStatus: async (
-    checkoutRequestId: string,
-  ): Promise<PaymentStatusResponse> => {
+  checkPaymentStatus: async (checkoutRequestId: string): Promise<PaymentStatusResponse> => {
     return api.get<PaymentStatusResponse>(
       `/payments/subscriptions/status/${checkoutRequestId}`,
       getToken(),

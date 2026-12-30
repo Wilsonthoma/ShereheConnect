@@ -12,11 +12,7 @@ export type BookingStatus =
 
 export type TicketStatus = 'ISSUED' | 'CHECKED_IN' | 'SCANNED' | 'REVOKED';
 
-export type VerificationAttemptStatus =
-  | 'PENDING'
-  | 'CONFIRMED'
-  | 'TIMED_OUT'
-  | 'REJECTED';
+export type VerificationAttemptStatus = 'PENDING' | 'CONFIRMED' | 'TIMED_OUT' | 'REJECTED';
 
 /**
  * Response from POST /bookings/:id/verify-sms and
@@ -45,11 +41,7 @@ export class BookingsApiError extends Error {
   readonly code?: string;
   readonly details?: unknown;
 
-  constructor(
-    message: string,
-    status: number,
-    options?: { code?: string; details?: unknown },
-  ) {
+  constructor(message: string, status: number, options?: { code?: string; details?: unknown }) {
     super(message);
     this.name = 'BookingsApiError';
     this.status = status;
@@ -131,7 +123,32 @@ export interface BookingPaymentSummary {
   amountKes: number;
   status: string;
   mpesaReceipt?: string | null;
+  checkoutRequestId?: string | null;
+  failureReason?: string | null;
+  method?: string;
   createdAt: string;
+}
+
+export type TicketStkStatus = 'PENDING' | 'PENDING_REVIEW' | 'SUCCESS' | 'FAILED' | 'MISMATCHED';
+
+export interface TicketStkInitiationResponse {
+  paymentId: string;
+  checkoutRequestId: string;
+  merchantRequestId: string;
+  amountKes: number;
+  customerMessage: string;
+  phoneNumber: string;
+}
+
+export interface TicketStkStatusResponse {
+  paymentId: string;
+  checkoutRequestId: string | null;
+  status: TicketStkStatus;
+  amountKes: number;
+  mpesaReceipt: string | null;
+  failureReason: string | null;
+  processedAt: string | null;
+  updatedAt: string;
 }
 
 export interface BookingPaymentInfo {
@@ -235,14 +252,9 @@ export interface PaymentEventRecord {
 }
 
 const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, '') ||
-  'http://localhost:3001';
+  process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, '') || 'http://localhost:3001';
 
-async function request<T>(
-  path: string,
-  init: RequestInit = {},
-  retryOn401 = true,
-): Promise<T> {
+async function request<T>(path: string, init: RequestInit = {}, retryOn401 = true): Promise<T> {
   const token = getToken();
   const headers = new Headers(init.headers);
 
@@ -294,10 +306,7 @@ async function request<T>(
           })
         : null;
     const message =
-      (parsed &&
-        (Array.isArray(parsed.message)
-          ? parsed.message.join(', ')
-          : parsed.message)) ||
+      (parsed && (Array.isArray(parsed.message) ? parsed.message.join(', ') : parsed.message)) ||
       parsed?.error ||
       `Request failed (${response.status})`;
     throw new BookingsApiError(message, response.status, {
@@ -334,30 +343,35 @@ export const bookingsApi = {
     return request<BookingPaymentInfo>(`/bookings/${encodeURIComponent(id)}/payment-info`);
   },
 
-  refreshBookingStatus(id: string): Promise<BookingRecord> {
-    return request<BookingRecord>(
-      `/bookings/${encodeURIComponent(id)}?sync=1`,
+  initiateTicketStkPush(id: string, phoneNumber: string): Promise<TicketStkInitiationResponse> {
+    return request<TicketStkInitiationResponse>(`/bookings/${encodeURIComponent(id)}/stk-push`, {
+      method: 'POST',
+      body: JSON.stringify({ phoneNumber }),
+    });
+  },
+
+  getTicketStkStatus(id: string, checkoutRequestId: string): Promise<TicketStkStatusResponse> {
+    const query = new URLSearchParams({ checkoutRequestId });
+    return request<TicketStkStatusResponse>(
+      `/bookings/${encodeURIComponent(id)}/stk-status?${query.toString()}`,
       { cache: 'no-store' },
     );
   },
 
-  cancelBooking(
-    id: string,
-    payload?: CancelBookingPayload,
-  ): Promise<BookingRecord> {
-    return request<BookingRecord>(
-      `/bookings/${encodeURIComponent(id)}/cancel`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify(payload ?? {}),
-      },
-    );
+  refreshBookingStatus(id: string): Promise<BookingRecord> {
+    return request<BookingRecord>(`/bookings/${encodeURIComponent(id)}?sync=1`, {
+      cache: 'no-store',
+    });
   },
 
-  listEventBookings(
-    eventId: string,
-    filter?: BookingFilterParams,
-  ): Promise<EventBookingsResponse> {
+  cancelBooking(id: string, payload?: CancelBookingPayload): Promise<BookingRecord> {
+    return request<BookingRecord>(`/bookings/${encodeURIComponent(id)}/cancel`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+
+  listEventBookings(eventId: string, filter?: BookingFilterParams): Promise<EventBookingsResponse> {
     const params = new URLSearchParams();
     if (filter?.status) params.set('status', filter.status);
     if (filter?.q) params.set('q', filter.q);
@@ -386,10 +400,7 @@ export const bookingsApi = {
    * Validation errors (wrong destination, short amount, receipt already
    * claimed) throw BookingsApiError with 400/409 and a specific message.
    */
-  verifyMpesaSms(
-    bookingId: string,
-    smsText: string,
-  ): Promise<VerificationAttemptResponse> {
+  verifyMpesaSms(bookingId: string, smsText: string): Promise<VerificationAttemptResponse> {
     return request<VerificationAttemptResponse>(
       `/bookings/${encodeURIComponent(bookingId)}/verify-sms`,
       {
@@ -414,9 +425,7 @@ export const bookingsApi = {
   },
 
   getPaymentEvents(bookingId: string): Promise<PaymentEventRecord[]> {
-    return request<PaymentEventRecord[]>(
-      `/bookings/${encodeURIComponent(bookingId)}/events`,
-    );
+    return request<PaymentEventRecord[]>(`/bookings/${encodeURIComponent(bookingId)}/events`);
   },
 };
 

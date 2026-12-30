@@ -3,7 +3,6 @@ import {
   ConflictException,
   Injectable,
   Logger,
-  UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -16,10 +15,10 @@ import {
   PaymentType,
   Prisma,
 } from '@prisma/client';
-import { timingSafeEqual } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BookingsService } from '../bookings/bookings.service';
+import { assertMpesaCallbackSecret } from '../common/mpesa-callback-auth';
 
 export interface C2bCallbackPayload {
   TransactionType?: string;
@@ -82,23 +81,11 @@ export class C2bTicketPaymentService {
     private readonly bookingsService: BookingsService,
   ) {}
 
-  verifyCallbackSecret(
-    providedHeader?: string,
-    providedQueryToken?: string,
-  ): void {
-    const expected = this.config.get<string>('MPESA_CALLBACK_SECRET')?.trim();
-    if (!expected) return;
-
-    const candidate = (providedHeader || providedQueryToken || '').trim();
-    if (!candidate) {
-      throw new UnauthorizedException('Missing callback authentication token');
-    }
-
-    const a = Buffer.from(candidate, 'utf8');
-    const b = Buffer.from(expected, 'utf8');
-    if (a.length !== b.length || !timingSafeEqual(a, b)) {
-      throw new UnauthorizedException('Invalid callback authentication token');
-    }
+  verifyCallbackSecret(providedSecret?: string): void {
+    assertMpesaCallbackSecret(
+      this.config.get<string>('MPESA_CALLBACK_SECRET'),
+      providedSecret,
+    );
   }
 
   private normalizeDigits(raw?: string | null): string {
@@ -106,7 +93,10 @@ export class C2bTicketPaymentService {
   }
 
   private normalizeRef(raw?: string | null): string {
-    return (raw ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return (raw ?? '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
   }
 
   private parseAmountKes(raw?: string | number | null): number {
@@ -156,13 +146,19 @@ export class C2bTicketPaymentService {
     if (byRef) return byRef;
 
     return this.prisma.booking.findFirst({
-      where: { claimedReceiptCode: { equals: normalized, mode: 'insensitive' } },
+      where: {
+        claimedReceiptCode: { equals: normalized, mode: 'insensitive' },
+      },
       select: BOOKING_MATCH_SELECT,
     });
   }
 
   async handleValidation(payload: C2bCallbackPayload) {
-    const billRef = (payload.BillRefNumber || payload.InvoiceNumber || '').trim();
+    const billRef = (
+      payload.BillRefNumber ||
+      payload.InvoiceNumber ||
+      ''
+    ).trim();
     const amountKes = this.parseAmountKes(payload.TransAmount);
     const booking = await this.findMatchingBooking(billRef);
 
@@ -197,7 +193,9 @@ export class C2bTicketPaymentService {
         ) {
           return this.normalizeDigits(m.shortcode) === incomingCode;
         }
-        return this.normalizeDigits(m.phoneNumber || m.shortcode) === incomingCode;
+        return (
+          this.normalizeDigits(m.phoneNumber || m.shortcode) === incomingCode
+        );
       });
       if (!matched) {
         return {
@@ -216,7 +214,8 @@ export class C2bTicketPaymentService {
       throw new BadRequestException('TransID is required for C2B confirmation');
     }
 
-    const shortcode = this.normalizeDigits(payload.BusinessShortCode) || 'UNKNOWN';
+    const shortcode =
+      this.normalizeDigits(payload.BusinessShortCode) || 'UNKNOWN';
     const accountRef =
       (payload.BillRefNumber || payload.InvoiceNumber || '').trim() || null;
     const amountKes = this.parseAmountKes(payload.TransAmount);
@@ -224,7 +223,9 @@ export class C2bTicketPaymentService {
     const now = new Date();
     const transactionAt = this.parseMpesaTransTime(payload.TransTime) ?? now;
 
-    const matchedBooking = await this.findMatchingBooking(accountRef ?? receiptCode);
+    const matchedBooking = await this.findMatchingBooking(
+      accountRef ?? receiptCode,
+    );
     const eventTitle = matchedBooking?.event.title ?? 'event';
 
     const result = await this.prisma.$transaction(async (tx) => {
@@ -272,7 +273,9 @@ export class C2bTicketPaymentService {
         .create({
           data: {
             ledgerId: ledgerTx.id,
-            eventType: isNewLedger ? 'C2B_LEDGER_RECEIVED' : 'C2B_LEDGER_UPDATED',
+            eventType: isNewLedger
+              ? 'C2B_LEDGER_RECEIVED'
+              : 'C2B_LEDGER_UPDATED',
             source: 'C2B_CALLBACK',
             receiptCode,
             amountKes,
@@ -285,7 +288,10 @@ export class C2bTicketPaymentService {
         where: {
           receiptCode,
           status: {
-            in: [PaymentClaimStatus.VERIFIED, PaymentClaimStatus.PENDING_REVIEW],
+            in: [
+              PaymentClaimStatus.VERIFIED,
+              PaymentClaimStatus.PENDING_REVIEW,
+            ],
           },
         },
         orderBy: { createdAt: 'desc' },
@@ -326,7 +332,10 @@ export class C2bTicketPaymentService {
         };
       }
 
-      if (ledgerTx.claimedBookingId && ledgerTx.claimedBookingId !== booking.id) {
+      if (
+        ledgerTx.claimedBookingId &&
+        ledgerTx.claimedBookingId !== booking.id
+      ) {
         throw new ConflictException(
           `Receipt ${receiptCode} is already allocated to another booking`,
         );
@@ -478,7 +487,9 @@ export class C2bTicketPaymentService {
     // Runs AFTER the transaction commits so it opens its own transaction.
     if (receiptCode) {
       try {
-        await this.bookingsService.resolveVerificationAttemptForReceipt(receiptCode);
+        await this.bookingsService.resolveVerificationAttemptForReceipt(
+          receiptCode,
+        );
       } catch (err) {
         this.logger.warn(
           `Failed to resolve verification attempt for ${receiptCode}: ${(err as Error).message}`,

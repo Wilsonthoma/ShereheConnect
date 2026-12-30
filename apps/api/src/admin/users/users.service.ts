@@ -109,7 +109,10 @@ export class UsersService {
       await this.notifications.create({
         userId: user.id,
         title: 'Account Suspended',
-        message: `Your account has been suspended. Reason: ${dto.reason}`,
+        message:
+          user.role === 'ORGANIZER'
+            ? `Your organizer account has been suspended. Reason: ${dto.reason}. Eligible confirmed ticket-sale earnings remain subject to the normal checks and will be included in the next scheduled monthly payout cycle.`
+            : `Your account has been suspended. Reason: ${dto.reason}`,
         type: 'ACCOUNT_SUSPENDED',
       });
     }

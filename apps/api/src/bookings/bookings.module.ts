@@ -7,7 +7,11 @@ import { BookingsExpiryService } from './bookings.expiry.service';
 import { BookingsService } from './bookings.service';
 
 @Module({
-  imports: [PrismaModule, NotificationsModule, forwardRef(() => PaymentsModule)],
+  imports: [
+    PrismaModule,
+    NotificationsModule,
+    forwardRef(() => PaymentsModule),
+  ],
   controllers: [BookingsController],
   providers: [BookingsService, BookingsExpiryService],
   exports: [BookingsService, BookingsExpiryService],

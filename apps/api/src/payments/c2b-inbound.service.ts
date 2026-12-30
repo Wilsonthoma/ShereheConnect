@@ -1,8 +1,8 @@
-import { Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BookingStatus, MpesaLedgerStatus, PaymentClaimStatus, PaymentMethodApi, PaymentStatus, PaymentType, Prisma } from '@prisma/client';
-import { timingSafeEqual } from 'crypto';
 import { createHash } from 'crypto';
+import { assertMpesaCallbackSecret } from '../common/mpesa-callback-auth';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BookingsService } from '../bookings/bookings.service';
@@ -19,16 +19,11 @@ export class C2bInboundService {
     private readonly bookingsService: BookingsService,
   ) {}
 
-  verifyCallbackSecret(providedHeader?: string, providedQueryToken?: string): void {
-    const expected = this.config.get<string>('MPESA_CALLBACK_SECRET')?.trim();
-    if (!expected) return;
-    const candidate = (providedHeader || providedQueryToken || '').trim();
-    if (!candidate) throw new UnauthorizedException('Missing callback authentication token');
-    const a = Buffer.from(candidate, 'utf8');
-    const b = Buffer.from(expected, 'utf8');
-    if (a.length !== b.length || !timingSafeEqual(a, b)) {
-      throw new UnauthorizedException('Invalid callback authentication token');
-    }
+  verifyCallbackSecret(providedSecret?: string): void {
+    assertMpesaCallbackSecret(
+      this.config.get<string>('MPESA_CALLBACK_SECRET'),
+      providedSecret,
+    );
   }
 
   private normalizeRef(raw?: string | null): string {

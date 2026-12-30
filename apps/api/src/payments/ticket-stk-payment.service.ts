@@ -22,6 +22,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function maskPhone(phone: string): string | null {
+  const digits = phone.replace(/\D/g, '');
+  if (!digits) return null;
+  return digits.length <= 6
+    ? digits
+    : `${digits.slice(0, 5)}***${digits.slice(-3)}`;
+}
+
 @Injectable()
 export class TicketStkPaymentService {
   private readonly logger = new Logger(TicketStkPaymentService.name);
@@ -50,8 +58,13 @@ export class TicketStkPaymentService {
     if (booking.attendeeId !== userId) {
       throw new ForbiddenException('You do not have access to this booking.');
     }
-    if (booking.status !== BookingStatus.PENDING || booking.expiresAt <= new Date()) {
-      throw new BadRequestException('This booking hold has expired or is no longer payable.');
+    if (
+      booking.status !== BookingStatus.PENDING ||
+      booking.expiresAt <= new Date()
+    ) {
+      throw new BadRequestException(
+        'This booking hold has expired or is no longer payable.',
+      );
     }
 
     const existing = await this.prisma.payment.findFirst({
@@ -133,7 +146,11 @@ export class TicketStkPaymentService {
     };
   }
 
-  async getStatus(userId: string, bookingId: string, checkoutRequestId: string) {
+  async getStatus(
+    userId: string,
+    bookingId: string,
+    checkoutRequestId: string,
+  ) {
     const payment = await this.prisma.payment.findFirst({
       where: {
         bookingId,
@@ -173,7 +190,11 @@ export class TicketStkPaymentService {
         paymentType: PaymentType.TICKET_PAYMENT,
       },
     });
-    if (!payment) return { ResultCode: 0, ResultDesc: 'Accepted (untracked ticket request)' };
+    if (!payment)
+      return {
+        ResultCode: 0,
+        ResultDesc: 'Accepted (untracked ticket request)',
+      };
     if (payment.status !== PaymentStatus.PENDING) {
       return { ResultCode: 0, ResultDesc: 'Already processed' };
     }
@@ -223,10 +244,51 @@ export class TicketStkPaymentService {
     const phone = String(values.get('PhoneNumber') ?? payment.mpesaPhone ?? '');
 
     if (!receipt || !Number.isFinite(amountKes)) {
-      throw new BadRequestException('Successful ticket STK callback is missing payment details.');
+      throw new BadRequestException(
+        'Successful ticket STK callback is missing payment details.',
+      );
     }
     if (!payment.bookingId) {
-      throw new BadRequestException('Ticket payment is not associated with a booking.');
+      throw new BadRequestException(
+        'Ticket payment is not associated with a booking.',
+      );
+    }
+
+    const receiptOwner = await this.prisma.payment.findFirst({
+      where: {
+        mpesaReceipt: receipt,
+        id: { not: payment.id },
+      },
+      select: { id: true },
+    });
+    if (receiptOwner) {
+      await this.prisma.$transaction(async (tx) => {
+        const updated = await tx.payment.updateMany({
+          where: { id: payment.id, status: PaymentStatus.PENDING },
+          data: {
+            status: PaymentStatus.MISMATCHED,
+            mpesaPhone: phone,
+            failureReason:
+              'M-Pesa receipt is already attached to another payment.',
+            rawCallbackPayload: callbackJson,
+            processedAt: new Date(),
+          },
+        });
+        if (updated.count) {
+          await tx.paymentEvent.create({
+            data: {
+              bookingId: payment.bookingId,
+              paymentId: payment.id,
+              eventType: 'TICKET_STK_RECEIPT_CONFLICT',
+              source: 'STK_CALLBACK',
+              receiptCode: receipt,
+              amountKes: Math.round(amountKes),
+              reason: 'M-Pesa receipt is already attached to another payment.',
+            },
+          });
+        }
+      });
+      return { ResultCode: 0, ResultDesc: 'Receipt conflict recorded' };
     }
 
     if (Math.round(amountKes) !== payment.amountKes) {
@@ -260,7 +322,40 @@ export class TicketStkPaymentService {
     }
 
     try {
-      await this.prisma.$transaction(async (tx) => {
+      const allocationResult = await this.prisma.$transaction(async (tx) => {
+        const previousLedger = await tx.mpesaLedgerTransaction.findUnique({
+          where: { receiptCode: receipt },
+          select: { claimedBookingId: true },
+        });
+        if (
+          previousLedger?.claimedBookingId &&
+          previousLedger.claimedBookingId !== payment.bookingId
+        ) {
+          await tx.payment.updateMany({
+            where: { id: payment.id, status: PaymentStatus.PENDING },
+            data: {
+              status: PaymentStatus.MISMATCHED,
+              mpesaReceipt: receipt,
+              mpesaPhone: phone,
+              failureReason:
+                'M-Pesa receipt is already allocated to another booking.',
+              rawCallbackPayload: callbackJson,
+              processedAt: new Date(),
+            },
+          });
+          await tx.paymentEvent.create({
+            data: {
+              bookingId: payment.bookingId,
+              paymentId: payment.id,
+              eventType: 'TICKET_STK_RECEIPT_CONFLICT',
+              source: 'STK_CALLBACK',
+              receiptCode: receipt,
+              reason: 'M-Pesa receipt is already allocated to another booking.',
+            },
+          });
+          return 'receipt-conflict';
+        }
+
         const claimed = await tx.payment.updateMany({
           where: { id: payment.id, status: PaymentStatus.PENDING },
           data: {
@@ -271,18 +366,8 @@ export class TicketStkPaymentService {
             processedAt: new Date(),
           },
         });
-        if (!claimed.count) return;
+        if (!claimed.count) return 'already-processed';
 
-        const previousLedger = await tx.mpesaLedgerTransaction.findUnique({
-          where: { receiptCode: receipt },
-          select: { claimedBookingId: true },
-        });
-        if (
-          previousLedger?.claimedBookingId &&
-          previousLedger.claimedBookingId !== payment.bookingId
-        ) {
-          throw new BadRequestException('M-Pesa receipt is already allocated to another booking.');
-        }
         await tx.mpesaLedgerTransaction.upsert({
           where: { receiptCode: receipt },
           update: {
@@ -297,7 +382,7 @@ export class TicketStkPaymentService {
             amountKes: Math.round(amountKes),
             shortcode: 'STK',
             accountRef: payment.billReference,
-            payerPhoneMasked: phone,
+            payerPhoneMasked: maskPhone(phone),
             transactionAt: new Date(),
             rawPayload: callbackJson,
             status: MpesaLedgerStatus.ALLOCATED,
@@ -324,7 +409,17 @@ export class TicketStkPaymentService {
             metadata: { checkoutRequestId },
           },
         });
+        return 'allocated';
       });
+      if (allocationResult !== 'allocated') {
+        return {
+          ResultCode: 0,
+          ResultDesc:
+            allocationResult === 'receipt-conflict'
+              ? 'Receipt conflict recorded'
+              : 'Already processed',
+        };
+      }
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -332,7 +427,9 @@ export class TicketStkPaymentService {
       ) {
         return { ResultCode: 0, ResultDesc: 'Duplicate receipt ignored' };
       }
-      this.logger.error(`Ticket STK callback processing failed: ${String(error)}`);
+      this.logger.error(
+        `Ticket STK callback processing failed: ${String(error)}`,
+      );
       throw error;
     }
 
@@ -350,7 +447,9 @@ export class TicketStkPaymentService {
           metadata: { bookingId: payment.bookingId, mpesaReceipt: receipt },
         })
         .catch((error: unknown) => {
-          this.logger.warn(`Could not notify ticket attendee: ${String(error)}`);
+          this.logger.warn(
+            `Could not notify ticket attendee: ${String(error)}`,
+          );
         });
     }
 
