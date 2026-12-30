@@ -29,7 +29,7 @@ interface UserLoginSession {
   lastActiveAt: string;
 }
 
-interface AdminUserDetailWithSessions extends AdminUserDetail {
+interface AdminUserDetailWithSessions extends Omit<AdminUserDetail, 'loginSessions'> {
   loginSessions?: UserLoginSession[] | null;
 }
 

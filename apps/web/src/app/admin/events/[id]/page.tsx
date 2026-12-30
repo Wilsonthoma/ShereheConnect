@@ -32,7 +32,7 @@ interface EventReviewEntry {
   } | null;
 }
 
-interface EventReviewableItem extends EventItem {
+interface EventReviewableItem extends Omit<EventItem, 'reviews'> {
   reviews?: EventReviewEntry[] | null;
 }
 

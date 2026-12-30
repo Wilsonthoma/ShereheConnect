@@ -178,7 +178,7 @@ export interface AuthUserResponse {
   phone: string;
   fullName: string;
   role: 'ATTENDEE' | 'ORGANIZER' | 'ADMIN';
-  status: string;
+  status: 'ACTIVE' | 'SUSPENDED' | 'DELETED';
   emailVerified?: boolean;
 }
 

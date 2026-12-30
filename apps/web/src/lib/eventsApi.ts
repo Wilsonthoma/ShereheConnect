@@ -196,10 +196,11 @@ export const publicEventsApi = {
    ORGANIZER
    ───────────────────────────── */
 export const organizerEventsApi = {
-  list: (token: string, params?: { status?: EventStatus; q?: string }) => {
+  list: (token: string, params?: { status?: EventStatus; q?: string; limit?: number }) => {
     const query = new URLSearchParams();
     if (params?.status) query.set('status', params.status);
     if (params?.q) query.set('q', params.q);
+    if (params?.limit) query.set('limit', String(params.limit));
     const qs = query.toString();
     return api.get<EventListResponse>(
       `/organizer/events${qs ? `?${qs}` : ''}`,

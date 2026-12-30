@@ -103,7 +103,7 @@ function OrganizerEventsListImpl({ events }: { events: EventItem[] }) {
               </div>
 
               <div className="mt-3 flex items-center text-[0.7rem] text-slate-400">
-                Submitted {new Date(event.createdAt).toLocaleDateString('en-GB')}
+                Submitted {event.createdAt ? new Date(event.createdAt).toLocaleDateString('en-GB') : '—'}
               </div>
             </div>
 

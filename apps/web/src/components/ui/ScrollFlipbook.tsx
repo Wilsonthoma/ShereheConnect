@@ -306,7 +306,6 @@ export function ScrollFlipbook({
       <div
         className="sticky top-0 flex items-center justify-center"
         style={{
-          height: '100vh',
           height: '100dvh',
         }}
       >

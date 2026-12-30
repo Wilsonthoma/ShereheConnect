@@ -112,7 +112,7 @@ export default function OrganizerEventDetailPage() {
   const runAction = async (
     action: 'submit' | 'cancel' | 'delete',
     confirmMessage: string | null,
-    fn: (token: string) => Promise<void>,
+    fn: (token: string) => Promise<unknown>,
     successMessage: string,
     afterSuccess?: () => void,
   ) => {

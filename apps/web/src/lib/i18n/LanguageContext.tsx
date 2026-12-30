@@ -14,7 +14,6 @@ import {
   LOCALES,
   dictionaries,
   type Locale,
-  type TranslationKey,
 } from './translations';
 
 type InterpolationValues = Record<string, string | number>;
@@ -23,7 +22,7 @@ interface LanguageContextValue {
   language: Locale;
   setLanguage: (lang: Locale) => void;
   /** Simple translate, with optional {token} interpolation */
-  t: (key: TranslationKey, values?: InterpolationValues) => string;
+  t: (key: string, values?: InterpolationValues) => string;
   /** Plural-aware translate — pass `count` */
   tp: (
     key: string,
@@ -85,7 +84,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const t = useCallback(
-    (key: TranslationKey, values?: InterpolationValues) => {
+    (key: string, values?: InterpolationValues) => {
       const dict = dictionaries[language] ?? dictionaries[DEFAULT_LOCALE];
       const raw = (dict as Record<string, string>)[key as string] ?? key;
       return interpolate(raw, values);
@@ -97,7 +96,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     (key: string, count: number, values?: InterpolationValues) => {
       const dict = dictionaries[language] ?? dictionaries[DEFAULT_LOCALE];
       const pluralKey = pickPluralKey(key, count);
-      const raw = dict[pluralKey] ?? pluralKey;
+      const raw = (dict as Record<string, string>)[pluralKey] ?? pluralKey;
       return interpolate(raw, { count, ...values });
     },
     [language],

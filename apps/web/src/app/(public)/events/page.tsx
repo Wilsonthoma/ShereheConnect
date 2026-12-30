@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { Suspense, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { Search, MapPin, Calendar, ChevronDown, Users, X } from 'lucide-react';
@@ -51,7 +51,7 @@ function getTierUnitPrice(
   return tier.priceKes;
 }
 
-export default function EventsPage() {
+function EventsPageContent() {
   const searchParams = useSearchParams();
   const initialCategory = searchParams.get('category');
   const { t, language } = useLanguage();
@@ -105,6 +105,7 @@ export default function EventsPage() {
       } finally {
         if (active) setLoading(false);
       }
+
     }, 250);
 
     return () => {
@@ -427,5 +428,15 @@ function PublicEventCard({
         </div>
       </div>
     </Link>
+  );
+}
+
+export default function EventsPage() {
+  return (
+    <Suspense
+      fallback={<main className="min-h-screen bg-slate-50 dark:bg-[#2B2B2B]" />}
+    >
+      <EventsPageContent />
+    </Suspense>
   );
 }

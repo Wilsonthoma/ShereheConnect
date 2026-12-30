@@ -2,6 +2,7 @@
 
 export const LOCALES = ['en', 'sw'] as const;
 export type Locale = (typeof LOCALES)[number];
+export type Language = Locale;
 export const DEFAULT_LOCALE: Locale = 'en';
 
 // ============================================

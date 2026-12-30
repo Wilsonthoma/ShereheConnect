@@ -238,7 +238,7 @@ export default function EditEventPage() {
 
   const [errors, setErrors] = useState<Record<string, string>>({});
 
-  const minDateTimeValue = useMemo(() => toLocalInput(new Date()), [step, form.startsAt]);
+  const minDateTimeValue = useMemo(() => toLocalInput(new Date().toISOString()), [step, form.startsAt]);
 
   useEffect(() => {
     const load = async () => {

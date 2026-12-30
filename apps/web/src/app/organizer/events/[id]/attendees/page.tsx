@@ -21,7 +21,7 @@ interface TierDetail {
   pricingMode?: 'PER_OCCUPANT' | 'BUNDLE_FIXED' | null;
 }
 
-interface AttendeeBookingItem extends BookingRecord {
+interface AttendeeBookingItem extends Omit<BookingRecord, 'ticketTier' | 'eTickets' | 'eTicket'> {
   ticketTier?: TierDetail | null;
   eTickets?: TicketEntry[];
   eTicket?: TicketEntry | null;
