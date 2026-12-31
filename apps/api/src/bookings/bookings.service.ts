@@ -93,10 +93,6 @@ export class BookingsService {
       : booking.quantity;
   }
 
-  private normalizeRef(raw?: string | null): string {
-    return (raw ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-  }
-
   // ─────────────── payment event log ───────────────
 
   async logPaymentEvent(
@@ -971,7 +967,13 @@ export class BookingsService {
         },
       });
 
-      return saved ? { ...saved, creditedBalanceKes: paidKes, refundPolicy: 'NO_CASH_REFUND_BALANCE_CREDIT' as const } : null;
+      return saved
+        ? {
+            ...saved,
+            creditedBalanceKes: paidKes,
+            refundPolicy: 'NO_CASH_REFUND_BALANCE_CREDIT' as const,
+          }
+        : null;
     });
 
     if (!updated) throw new NotFoundException('Booking not found after cancellation');
@@ -1183,7 +1185,7 @@ export class BookingsService {
     dto: ChangeBookingEventDto,
   ) {
     try {
-      return await this.prisma.$transaction(async (tx) => {
+      const outcome = await this.prisma.$transaction(async (tx) => {
         const [account] = await tx.$queryRaw<Array<{ promo_balance_kes: number }>>`
           SELECT promo_balance_kes FROM users WHERE id = ${userId}::uuid FOR UPDATE
         `;
@@ -1330,7 +1332,7 @@ export class BookingsService {
 
         const completedBooking =
           quote.amountDueKes === 0
-            ? await this.completeBookingChange(change.id, tx)
+            ? await this.completeBookingChangeInTx(change.id, tx)
             : null;
 
         return {
@@ -1345,6 +1347,27 @@ export class BookingsService {
           booking: completedBooking ?? targetBooking,
         };
       });
+
+      if (outcome.status === BookingChangeStatus.COMPLETED) {
+        const confirmed = outcome.booking as ConfirmedBookingWithTickets;
+        await this.notifySafely({
+          userId,
+          type: 'BOOKING_CONFIRMED',
+          title: 'Event Change Confirmed',
+          message:
+            outcome.promoCreditKes > 0
+              ? `Your booking ${confirmed.bookingReference} is confirmed and KES ${outcome.promoCreditKes} has been credited to your account balance.`
+              : `Your booking ${confirmed.bookingReference} is confirmed and your e-tickets are ready.`,
+          metadata: {
+            bookingId: confirmed.id,
+            bookingReference: confirmed.bookingReference,
+            eventId: confirmed.eventId,
+            promoCreditKes: outcome.promoCreditKes,
+          },
+        });
+      }
+
+      return outcome;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         throw new ConflictException('A change for this booking is already being processed.');
@@ -1353,7 +1376,7 @@ export class BookingsService {
     }
   }
 
-  private async completeBookingChange(
+  private async completeBookingChangeInTx(
     changeId: string,
     tx: Prisma.TransactionClient,
   ): Promise<ConfirmedBookingWithTickets> {
@@ -1441,7 +1464,7 @@ export class BookingsService {
       WHERE id = ${change.sourceBooking.ticketTierId}::uuid
     `;
 
-    const booking = await this.confirmBookingPayment(change.targetBooking.id, tx, true);
+    const booking = await this.confirmBookingPaymentInTx(change.targetBooking.id, tx, true);
     if (change.promoCreditKes > 0) {
       await tx.user.update({
         where: { id: change.targetBooking.attendeeId },
@@ -1837,91 +1860,95 @@ export class BookingsService {
 
   // ─────────────── confirmation (called from STK callback + C2B) ───────────────
 
+  private async confirmBookingPaymentInTx(
+    bookingId: string,
+    tx: Prisma.TransactionClient,
+    skipBookingChange = false,
+  ): Promise<ConfirmedBookingWithTickets> {
+    if (!skipBookingChange) {
+      const change = await tx.bookingChange.findUnique({
+        where: { targetBookingId: bookingId },
+        select: { id: true, status: true },
+      });
+      if (change?.status === BookingChangeStatus.PENDING_PAYMENT) {
+        return this.completeBookingChangeInTx(change.id, tx);
+      }
+      if (change && change.status !== BookingChangeStatus.COMPLETED) {
+        throw new ConflictException('This booking change is no longer active.');
+      }
+    }
+
+    const booking = await tx.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        id: true,
+        bookingReference: true,
+        attendeeId: true,
+        eventId: true,
+        ticketTierId: true,
+        quantity: true,
+        occupantsCount: true,
+        totalAmountKes: true,
+        amountDueKes: true,
+        promoAppliedKes: true,
+        status: true,
+        confirmedAt: true,
+        eTickets: { select: { ticketIndex: true } },
+      },
+    });
+    if (!booking) throw new NotFoundException('Booking not found for payment confirmation');
+
+    const seatsCount = this.getSeatsForBooking(booking);
+
+    if (booking.status === BookingStatus.CONFIRMED) {
+      const eTickets = await this.issueTicketsForBooking(tx, booking, booking.eTickets);
+      return { ...booking, eTickets };
+    }
+
+    const confirmedAt = new Date();
+    const transitioned = await tx.booking.updateMany({
+      where: {
+        id: booking.id,
+        status: {
+          in: [
+            BookingStatus.PENDING,
+            BookingStatus.PAYMENT_RECEIVED,
+            BookingStatus.EXPIRED,
+            BookingStatus.FAILED,
+          ],
+        },
+      },
+      data: {
+        status: BookingStatus.CONFIRMED,
+        confirmedAt,
+        cancelledAt: null,
+        cancellationReason: null,
+      },
+    });
+
+    if (transitioned.count > 0) {
+      await this.confirmReservationToSold(
+        tx,
+        booking.ticketTierId,
+        seatsCount,
+        booking.status === BookingStatus.PENDING,
+      );
+    }
+
+    const eTickets = await this.issueTicketsForBooking(tx, booking, booking.eTickets);
+    return { ...booking, status: BookingStatus.CONFIRMED, confirmedAt, eTickets };
+  }
+
   async confirmBookingPayment(
     bookingId: string,
     txClient?: Prisma.TransactionClient,
     skipBookingChange = false,
   ): Promise<ConfirmedBookingWithTickets> {
-    const run = async (
-      tx: Prisma.TransactionClient,
-    ): Promise<ConfirmedBookingWithTickets> => {
-      if (!skipBookingChange) {
-        const change = await tx.bookingChange.findUnique({
-          where: { targetBookingId: bookingId },
-          select: { id: true, status: true },
-        });
-        if (change?.status === BookingChangeStatus.PENDING_PAYMENT) {
-          return this.completeBookingChange(change.id, tx);
-        }
-        if (change && change.status !== BookingChangeStatus.COMPLETED) {
-          throw new ConflictException('This booking change is no longer active.');
-        }
-      }
-
-      const booking = await tx.booking.findUnique({
-        where: { id: bookingId },
-        select: {
-          id: true,
-          bookingReference: true,
-          attendeeId: true,
-          eventId: true,
-          ticketTierId: true,
-          quantity: true,
-          occupantsCount: true,
-          totalAmountKes: true,
-          amountDueKes: true,
-          promoAppliedKes: true,
-          status: true,
-          confirmedAt: true,
-          eTickets: { select: { ticketIndex: true } },
-        },
-      });
-      if (!booking) throw new NotFoundException('Booking not found for payment confirmation');
-
-      const seatsCount = this.getSeatsForBooking(booking);
-
-      if (booking.status === BookingStatus.CONFIRMED) {
-        const eTickets = await this.issueTicketsForBooking(tx, booking, booking.eTickets);
-        return { ...booking, eTickets };
-      }
-
-      const confirmedAt = new Date();
-      const transitioned = await tx.booking.updateMany({
-        where: {
-          id: booking.id,
-          status: {
-            in: [
-              BookingStatus.PENDING,
-              BookingStatus.PAYMENT_RECEIVED,
-              BookingStatus.EXPIRED,
-              BookingStatus.FAILED,
-            ],
-          },
-        },
-        data: {
-          status: BookingStatus.CONFIRMED,
-          confirmedAt,
-          cancelledAt: null,
-          cancellationReason: null,
-        },
-      });
-
-      if (transitioned.count > 0) {
-        await this.confirmReservationToSold(
-          tx,
-          booking.ticketTierId,
-          seatsCount,
-          booking.status === BookingStatus.PENDING,
-        );
-      }
-
-      const eTickets = await this.issueTicketsForBooking(tx, booking, booking.eTickets);
-      return { ...booking, status: BookingStatus.CONFIRMED, confirmedAt, eTickets };
-    };
-
     const result = txClient
-      ? await run(txClient)
-      : await this.prisma.$transaction(run);
+      ? await this.confirmBookingPaymentInTx(bookingId, txClient, skipBookingChange)
+      : await this.prisma.$transaction((tx) =>
+          this.confirmBookingPaymentInTx(bookingId, tx, skipBookingChange),
+        );
 
     await this.notifySafely({
       userId: result.attendeeId,

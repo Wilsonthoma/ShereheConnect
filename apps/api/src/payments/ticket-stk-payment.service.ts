@@ -18,6 +18,8 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { BookingsService } from '../bookings/bookings.service';
 import { DarajaService } from './daraja.service';
 
+const STK_PROMPT_WINDOW_SECONDS = 60;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -41,7 +43,62 @@ export class TicketStkPaymentService {
     private readonly notifications: NotificationsService,
   ) {}
 
+  private isPromptWindowExpired(createdAt: Date, now: Date): boolean {
+    return now.getTime() - createdAt.getTime() >= STK_PROMPT_WINDOW_SECONDS * 1000;
+  }
+
+  private async expireStalePromptIfDue(
+    payment: {
+      id: string;
+      bookingId: string | null;
+      status: PaymentStatus;
+      createdAt: Date;
+    },
+    now: Date,
+  ): Promise<PaymentStatus> {
+    if (
+      payment.status !== PaymentStatus.PENDING ||
+      !this.isPromptWindowExpired(payment.createdAt, now)
+    ) {
+      return payment.status;
+    }
+
+    const reason = `M-Pesa STK prompt window (${STK_PROMPT_WINDOW_SECONDS}s) expired`;
+    await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.payment.updateMany({
+        where: { id: payment.id, status: PaymentStatus.PENDING },
+        data: {
+          status: PaymentStatus.FAILED,
+          failureReason: reason,
+          processedAt: now,
+        },
+      });
+      if (!updated.count) return;
+
+      if (payment.bookingId) {
+        await this.bookings.failPendingBookingChange(
+          payment.bookingId,
+          tx,
+          reason,
+        );
+      }
+      await tx.paymentEvent.create({
+        data: {
+          bookingId: payment.bookingId,
+          paymentId: payment.id,
+          eventType: 'TICKET_STK_PROMPT_TIMED_OUT',
+          source: 'STK_CALLBACK',
+          reason,
+          metadata: { promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS },
+        },
+      });
+    });
+
+    return PaymentStatus.FAILED;
+  }
+
   async initiate(userId: string, bookingId: string, phoneNumber: string) {
+    const now = new Date();
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
       select: {
@@ -61,10 +118,10 @@ export class TicketStkPaymentService {
     if (
       (booking.status !== BookingStatus.PENDING &&
         booking.status !== BookingStatus.PENDING_VERIFICATION) ||
-      booking.expiresAt <= new Date()
+      booking.expiresAt <= now
     ) {
       throw new BadRequestException(
-        'This booking hold has expired or is no longer payable.',
+        'This 5-minute booking reservation has expired or is no longer payable.',
       );
     }
     if (booking.amountDueKes <= 0) {
@@ -84,6 +141,9 @@ export class TicketStkPaymentService {
       orderBy: { createdAt: 'desc' },
       select: {
         id: true,
+        bookingId: true,
+        status: true,
+        createdAt: true,
         checkoutRequestId: true,
         merchantRequestId: true,
         amountKes: true,
@@ -91,14 +151,19 @@ export class TicketStkPaymentService {
       },
     });
     if (existing?.checkoutRequestId) {
-      return {
-        paymentId: existing.id,
-        checkoutRequestId: existing.checkoutRequestId,
-        merchantRequestId: existing.merchantRequestId,
-        amountKes: existing.amountKes,
-        customerMessage: 'A payment request is already in progress.',
-        phoneNumber: existing.mpesaPhone,
-      };
+      const currentStatus = await this.expireStalePromptIfDue(existing, now);
+      if (currentStatus === PaymentStatus.PENDING) {
+        return {
+          paymentId: existing.id,
+          checkoutRequestId: existing.checkoutRequestId,
+          merchantRequestId: existing.merchantRequestId,
+          amountKes: existing.amountKes,
+          customerMessage: 'A payment request is already in progress.',
+          phoneNumber: existing.mpesaPhone,
+          promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
+          reservationExpiresAt: booking.expiresAt,
+        };
+      }
     }
 
     const formattedPhone = this.daraja.formatMsisdn(phoneNumber);
@@ -124,7 +189,9 @@ export class TicketStkPaymentService {
           initiation: {
             bookingId,
             attendeeId: userId,
-            initiatedAt: new Date().toISOString(),
+            initiatedAt: now.toISOString(),
+            promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
+            reservationExpiresAt: booking.expiresAt.toISOString(),
           },
         },
       },
@@ -138,7 +205,10 @@ export class TicketStkPaymentService {
         eventType: 'TICKET_STK_INITIATED',
         source: 'STK_CALLBACK',
         amountKes: booking.amountDueKes,
-        metadata: { checkoutRequestId: stkResponse.CheckoutRequestID },
+        metadata: {
+          checkoutRequestId: stkResponse.CheckoutRequestID,
+          promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
+        },
       },
     });
 
@@ -149,6 +219,8 @@ export class TicketStkPaymentService {
       amountKes: booking.amountDueKes,
       customerMessage: stkResponse.CustomerMessage,
       phoneNumber: formattedPhone,
+      promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
+      reservationExpiresAt: booking.expiresAt,
     };
   }
 
@@ -163,20 +235,48 @@ export class TicketStkPaymentService {
         checkoutRequestId,
         paymentType: PaymentType.TICKET_PAYMENT,
       },
-      include: { booking: { select: { attendeeId: true, status: true } } },
+      include: {
+        booking: {
+          select: {
+            attendeeId: true,
+            status: true,
+            amountDueKes: true,
+            expiresAt: true,
+          },
+        },
+      },
     });
     if (!payment) throw new NotFoundException('Payment request not found.');
     if (payment.booking?.attendeeId !== userId) {
       throw new ForbiddenException('You do not have access to this payment.');
     }
+
+    const now = new Date();
+    const effectiveStatus = await this.expireStalePromptIfDue(payment, now);
+    const failureReason =
+      effectiveStatus === PaymentStatus.FAILED && !payment.failureReason
+        ? `M-Pesa STK prompt window (${STK_PROMPT_WINDOW_SECONDS}s) expired`
+        : payment.failureReason;
+
+    const canRetryPayment = Boolean(
+      payment.booking &&
+        payment.booking.status === BookingStatus.PENDING &&
+        payment.booking.amountDueKes > 0 &&
+        payment.booking.expiresAt > now &&
+        effectiveStatus === PaymentStatus.FAILED,
+    );
+
     return {
       paymentId: payment.id,
       checkoutRequestId: payment.checkoutRequestId,
-      status: payment.status,
+      status: effectiveStatus,
       amountKes: payment.amountKes,
       mpesaReceipt: payment.mpesaReceipt,
-      failureReason: payment.failureReason,
+      failureReason,
       bookingStatus: payment.booking?.status ?? null,
+      reservationExpiresAt: payment.booking?.expiresAt ?? null,
+      canRetryPayment,
+      promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
       processedAt: payment.processedAt,
       updatedAt: payment.updatedAt,
     };

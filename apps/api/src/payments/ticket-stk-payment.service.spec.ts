@@ -13,6 +13,7 @@ describe('TicketStkPaymentService', () => {
     billReference: 'SHC-1001',
     checkoutRequestId: 'checkout-1',
     status: 'PENDING',
+    createdAt: new Date(),
   };
   const txMock = {
     payment: { updateMany: jest.fn() },
@@ -64,7 +65,7 @@ describe('TicketStkPaymentService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     prismaMock.payment.findFirst
-      .mockResolvedValueOnce(payment)
+      .mockResolvedValueOnce({ ...payment, createdAt: new Date() })
       .mockResolvedValueOnce(null);
     txMock.payment.updateMany.mockResolvedValue({ count: 1 });
     txMock.paymentEvent.create.mockResolvedValue({});
@@ -89,7 +90,7 @@ describe('TicketStkPaymentService', () => {
       id: 'booking-1',
       attendeeId: 'user-1',
       bookingReference: 'SHC-1001',
-      totalAmountKes: 1000,
+      amountDueKes: 1000,
       status: 'PENDING_VERIFICATION',
       expiresAt: new Date(Date.now() + 30_000),
       event: { title: 'Community Concert' },
@@ -109,6 +110,90 @@ describe('TicketStkPaymentService', () => {
     ).resolves.toMatchObject({
       paymentId: 'payment-1',
       checkoutRequestId: 'checkout-1',
+      promptWindowSeconds: 60,
+    });
+  });
+
+  it('expires a stale 60-second STK prompt and starts a new one while the 5-minute hold is active', async () => {
+    const reservationExpiresAt = new Date(Date.now() + 3 * 60_000);
+    prismaMock.booking.findUnique.mockResolvedValueOnce({
+      id: 'booking-1',
+      attendeeId: 'user-1',
+      bookingReference: 'SHC-1001',
+      amountDueKes: 1000,
+      status: 'PENDING',
+      expiresAt: reservationExpiresAt,
+      event: { title: 'Community Concert' },
+    });
+    prismaMock.payment.findFirst.mockReset().mockResolvedValueOnce({
+      id: 'payment-old',
+      bookingId: 'booking-1',
+      status: 'PENDING',
+      createdAt: new Date(Date.now() - 65_000),
+      checkoutRequestId: 'checkout-old',
+      merchantRequestId: 'merchant-old',
+      amountKes: 1000,
+      mpesaPhone: '254712345678',
+    });
+    darajaMock.formatMsisdn.mockReturnValue('254712345678');
+    darajaMock.initiateStkPush.mockResolvedValueOnce({
+      CheckoutRequestID: 'checkout-retry',
+      MerchantRequestID: 'merchant-retry',
+      CustomerMessage: 'Prompt sent again',
+    });
+    prismaMock.payment.create.mockResolvedValueOnce({ id: 'payment-retry' });
+
+    await expect(
+      service.initiate('user-1', 'booking-1', '0712345678'),
+    ).resolves.toMatchObject({
+      paymentId: 'payment-retry',
+      checkoutRequestId: 'checkout-retry',
+      customerMessage: 'Prompt sent again',
+    });
+
+    expect(txMock.payment.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'payment-old', status: 'PENDING' },
+        data: expect.objectContaining({ status: 'FAILED' }),
+      }),
+    );
+    expect(bookingsMock.failPendingBookingChange).toHaveBeenCalledWith(
+      'booking-1',
+      txMock,
+      expect.stringContaining('60s'),
+    );
+    expect(darajaMock.initiateStkPush).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks an expired 60-second prompt as FAILED in getStatus and allows retry while in hold', async () => {
+    prismaMock.payment.findFirst.mockReset().mockResolvedValueOnce({
+      id: 'payment-old',
+      bookingId: 'booking-1',
+      checkoutRequestId: 'checkout-old',
+      status: 'PENDING',
+      amountKes: 1000,
+      mpesaReceipt: null,
+      failureReason: null,
+      processedAt: null,
+      updatedAt: new Date(Date.now() - 65_000),
+      createdAt: new Date(Date.now() - 65_000),
+      booking: {
+        attendeeId: 'user-1',
+        status: 'PENDING',
+        amountDueKes: 1000,
+        expiresAt: new Date(Date.now() + 2 * 60_000),
+      },
+    });
+
+    await expect(
+      service.getStatus('user-1', 'booking-1', 'checkout-old'),
+    ).resolves.toMatchObject({
+      paymentId: 'payment-old',
+      checkoutRequestId: 'checkout-old',
+      status: 'FAILED',
+      bookingStatus: 'PENDING',
+      canRetryPayment: true,
+      promptWindowSeconds: 60,
     });
   });
 
