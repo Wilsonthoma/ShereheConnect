@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type FormEvent,
 } from 'react';
@@ -84,6 +85,13 @@ export default function EventDetailPage() {
 
   const isSw = language === 'sw';
   const localeTag = isSw ? 'sw-KE' : 'en-KE';
+
+  const tRef = useRef(t);
+  const isSwRef = useRef(isSw);
+  useEffect(() => {
+    tRef.current = t;
+    isSwRef.current = isSw;
+  }, [t, isSw]);
 
   const tr = useCallback<TranslateFn>(
     (key, interpParams) => resolveLabel(t, isSw, key, interpParams),
@@ -265,7 +273,7 @@ export default function EventDetailPage() {
             typeof data?.message === 'string' ? data.message : null;
           throw new Error(
             serverMessage ||
-              resolveLabel(t, isSw, 'evt.detail.fetchFailed', {
+              resolveLabel(tRef.current, isSwRef.current, 'evt.detail.fetchFailed', {
                 status: res.status,
               }),
           );
@@ -275,7 +283,9 @@ export default function EventDetailPage() {
 
         const loadedEvent = (data?.event ?? data) as EventDetail | null;
         if (!loadedEvent?.id) {
-          throw new Error(resolveLabel(t, isSw, 'evt.detail.loadError'));
+          throw new Error(
+            resolveLabel(tRef.current, isSwRef.current, 'evt.detail.loadError'),
+          );
         }
 
         setEvent(loadedEvent);
@@ -342,7 +352,7 @@ export default function EventDetailPage() {
         setError(
           err instanceof Error
             ? err.message
-            : resolveLabel(t, isSw, 'evt.detail.loadError'),
+            : resolveLabel(tRef.current, isSwRef.current, 'evt.detail.loadError'),
         );
       } finally {
         if (active && !controller.signal.aborted) {
@@ -356,7 +366,6 @@ export default function EventDetailPage() {
       active = false;
       controller.abort();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slug]);
 
   const selectedTier = useMemo(

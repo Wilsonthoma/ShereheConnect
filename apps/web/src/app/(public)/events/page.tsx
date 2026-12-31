@@ -66,6 +66,10 @@ function EventsPageContent() {
   );
   const [county, setCounty] = useState('');
 
+  useEffect(() => {
+    setSelectedCategory(initialCategory);
+  }, [initialCategory]);
+
   const localeTag = language === 'sw' ? 'sw-KE' : 'en-KE';
   const dateFormatter = useMemo(
     () =>
@@ -105,7 +109,6 @@ function EventsPageContent() {
       } finally {
         if (active) setLoading(false);
       }
-
     }, 250);
 
     return () => {

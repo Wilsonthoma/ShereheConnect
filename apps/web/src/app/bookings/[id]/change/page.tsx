@@ -87,11 +87,18 @@ function ChangeBookingContent() {
   }, [search, t]);
 
   useEffect(() => {
-    if (!eventId) return;
+    if (!eventId) {
+      setLoadingDestination(false);
+      return;
+    }
     const selectedEvent = events.find((event) => event.id === eventId);
-    if (!selectedEvent) return;
+    if (!selectedEvent) {
+      setLoadingDestination(false);
+      return;
+    }
 
     let active = true;
+    setLoadingDestination(true);
     publicEventsApi
       .detail(selectedEvent.slug)
       .then((details) => {

@@ -66,6 +66,17 @@ export interface CancelBookingPayload {
   reason?: string;
 }
 
+export interface CancelBookingResponse {
+  id: string;
+  bookingReference: string;
+  status: BookingStatus;
+  cancelledAt?: string | null;
+  creditedBalanceKes: number;
+  refundPolicy: 'NO_CASH_REFUND_BALANCE_CREDIT';
+  event: { id: string; title: string };
+  ticketTier: { id: string; name: string };
+}
+
 export interface CheckInTicketPayload {
   ticketCode?: string;
   qrToken?: string;
@@ -138,6 +149,8 @@ export interface TicketStkInitiationResponse {
   amountKes: number;
   customerMessage: string;
   phoneNumber: string;
+  promptWindowSeconds?: number;
+  reservationExpiresAt?: string;
 }
 
 export interface TicketStkStatusResponse {
@@ -148,6 +161,9 @@ export interface TicketStkStatusResponse {
   mpesaReceipt: string | null;
   failureReason: string | null;
   bookingStatus?: BookingStatus | null;
+  reservationExpiresAt?: string | null;
+  canRetryPayment?: boolean;
+  promptWindowSeconds?: number;
   processedAt: string | null;
   updatedAt: string;
 }
@@ -155,6 +171,9 @@ export interface TicketStkStatusResponse {
 export interface BookingPaymentInfo {
   paymentMode: 'CENTRAL';
   phonePromptRequired: true;
+  reservationExpiresAt?: string;
+  canRetryPayment?: boolean;
+  stkPromptWindowSeconds?: number;
 }
 
 export interface BookingAttendeeSummary {
@@ -183,6 +202,8 @@ export interface BookingRecord {
   confirmedAt?: string | null;
   cancelledAt?: string | null;
   cancellationReason?: string | null;
+  canRetryPayment?: boolean;
+  stkPromptWindowSeconds?: number;
   createdAt: string;
   updatedAt: string;
   event: BookingEventSummary;
@@ -205,6 +226,7 @@ export interface BookingChangeQuote {
   promoAppliedKes: number;
   amountDueKes: number;
   promoCreditKes: number;
+  stkPromptWindowSeconds?: number;
 }
 
 export interface BookingChangeResponse {
@@ -212,6 +234,7 @@ export interface BookingChangeResponse {
   status: 'PENDING_PAYMENT' | 'COMPLETED';
   amountDueKes: number;
   promoCreditKes: number;
+  stkPromptWindowSeconds?: number;
   booking: Partial<BookingRecord> & { id: string };
 }
 
@@ -410,11 +433,17 @@ export const bookingsApi = {
     });
   },
 
-  cancelBooking(id: string, payload?: CancelBookingPayload): Promise<BookingRecord> {
-    return request<BookingRecord>(`/bookings/${encodeURIComponent(id)}/cancel`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload ?? {}),
-    });
+  cancelBooking(
+    id: string,
+    payload?: CancelBookingPayload,
+  ): Promise<CancelBookingResponse> {
+    return request<CancelBookingResponse>(
+      `/bookings/${encodeURIComponent(id)}/cancel`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload ?? {}),
+      },
+    );
   },
 
   listEventBookings(eventId: string, filter?: BookingFilterParams): Promise<EventBookingsResponse> {

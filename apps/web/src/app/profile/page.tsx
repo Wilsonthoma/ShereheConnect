@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import {
@@ -11,6 +11,7 @@ import {
   Save,
   ShieldCheck,
   AlertCircle,
+  Wallet,
 } from 'lucide-react';
 import { Button, FullPageLoader } from '@/components/ui';
 import { AttendeePageShell } from '@/components/layout/AttendeePageShell';
@@ -32,6 +33,18 @@ function translateWithFallback(
 ): string {
   const value = t(key);
   return value === key ? fallback : value;
+}
+
+function parsePromoBalance(source: unknown): number {
+  if (!source || typeof source !== 'object') return 0;
+  const record = source as Record<string, unknown>;
+  const nestedUser =
+    record.user && typeof record.user === 'object'
+      ? (record.user as Record<string, unknown>)
+      : record;
+  const raw = nestedUser.promoBalanceKes ?? record.promoBalanceKes ?? 0;
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  return Number.isFinite(num) && num > 0 ? num : 0;
 }
 
 interface ProfileFormValues {
@@ -60,6 +73,83 @@ const ProtectedRoute = dynamic(
     ),
   },
 );
+
+interface AccountBalanceCardProps {
+  balanceKes: number;
+  formattedBalance: string;
+}
+
+function AccountBalanceCard({
+  balanceKes,
+  formattedBalance,
+}: AccountBalanceCardProps) {
+  const { t } = useLanguage();
+  const tr = (key: string, fallback: string): string =>
+    translateWithFallback(t as TranslateFn, key, fallback);
+
+  return (
+    <section
+      aria-label={tr('profile.balance.label', 'Account Balance')}
+      className="
+        mb-6
+        bg-white dark:bg-slate-900
+        rounded-2xl
+        border border-slate-200 dark:border-slate-800
+        p-5 md:p-6
+        flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4
+        transition-colors
+      "
+    >
+      <div className="flex items-start sm:items-center gap-3.5">
+        <div className="w-11 h-11 rounded-xl bg-brand-gradient flex items-center justify-center shrink-0">
+          <Wallet className="w-5 h-5 text-white" />
+        </div>
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+            {tr('profile.balance.label', 'Account Balance')}
+          </p>
+          <p className="text-2xl font-extrabold text-slate-900 dark:text-white mt-0.5">
+            {formattedBalance}
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            {balanceKes > 0
+              ? tr(
+                  'profile.balance.creditHint',
+                  'Applied automatically toward eligible bookings and event changes.',
+                )
+              : tr(
+                  'profile.balance.emptyHint',
+                  'Credits from cancelled confirmed bookings or event changes appear here.',
+                )}
+          </p>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-2.5 shrink-0">
+        <Link href="/bookings">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="rounded-xl border-slate-200 dark:border-slate-700 text-xs font-semibold"
+          >
+            {tr('profile.balance.viewBookings', 'My Bookings')}
+          </Button>
+        </Link>
+        <Link href="/events">
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            className="rounded-xl bg-coddy-blue hover:bg-coddy-blue-hover text-white border-none text-xs font-semibold"
+          >
+            {tr('profile.balance.browseEvents', 'Browse Events')}
+          </Button>
+        </Link>
+      </div>
+    </section>
+  );
+}
 
 interface ProfileDetailsFormProps {
   form: ProfileFormValues;
@@ -218,13 +308,20 @@ const ProfileDetailsForm = dynamic(
 );
 
 function ProfileContent() {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
+  const localeTag = language === 'sw' ? 'sw-KE' : 'en-KE';
 
   const tr = (key: string, fallback: string): string =>
     translateWithFallback(t as TranslateFn, key, fallback);
 
+  const numberFormatter = useMemo(
+    () => new Intl.NumberFormat(localeTag),
+    [localeTag],
+  );
+
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [promoBalanceKes, setPromoBalanceKes] = useState<number>(0);
   const [form, setForm] = useState<ProfileFormValues>({
     fullName: '',
     phone: '',
@@ -233,6 +330,7 @@ function ProfileContent() {
   const [errors, setErrors] = useState<ProfileFormErrors>({});
 
   useEffect(() => {
+    let active = true;
     const u = getUser();
     if (u) {
       setForm({
@@ -240,9 +338,65 @@ function ProfileContent() {
         phone: u.phone || '',
         email: u.email || '',
       });
+      setPromoBalanceKes(parsePromoBalance(u));
     }
-    setLoading(false);
+
+    const token = getToken();
+    if (!token) {
+      setLoading(false);
+      return;
+    }
+
+    (async () => {
+      try {
+        const res = await api.get<Record<string, unknown>>('/auth/me', token);
+        if (!active) return;
+        const payloadUser =
+          res?.user && typeof res.user === 'object'
+            ? (res.user as Record<string, unknown>)
+            : res;
+        const latestBalance = parsePromoBalance(res);
+        setPromoBalanceKes(latestBalance);
+
+        setForm((prev) => ({
+          fullName:
+            typeof payloadUser?.fullName === 'string'
+              ? payloadUser.fullName
+              : prev.fullName,
+          phone:
+            typeof payloadUser?.phone === 'string'
+              ? payloadUser.phone
+              : prev.phone,
+          email:
+            typeof payloadUser?.email === 'string'
+              ? payloadUser.email
+              : prev.email,
+        }));
+
+        const existing = getUser();
+        if (existing) {
+          setAuth(token, null, {
+            ...existing,
+            ...(payloadUser as Record<string, unknown>),
+            promoBalanceKes: latestBalance,
+          } as typeof existing);
+        }
+      } catch {
+        // Keep cached user values on transient network error
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
   }, []);
+
+  const formattedBalance = useMemo(
+    () => `KES ${numberFormatter.format(promoBalanceKes)}`,
+    [numberFormatter, promoBalanceKes],
+  );
 
   const validate = (): boolean => {
     const nextErrors: ProfileFormErrors = {};
@@ -261,7 +415,7 @@ function ProfileContent() {
     setSaving(true);
     try {
       const token = getToken();
-      await api.patch(
+      const updatedRes = await api.patch<Record<string, unknown>>(
         '/auth/profile',
         {
           fullName: form.fullName.trim(),
@@ -270,13 +424,25 @@ function ProfileContent() {
         token,
       );
 
+      const latestBalance =
+        updatedRes &&
+        ('promoBalanceKes' in updatedRes ||
+          (updatedRes.user &&
+            typeof updatedRes.user === 'object' &&
+            'promoBalanceKes' in updatedRes.user))
+          ? parsePromoBalance(updatedRes)
+          : promoBalanceKes;
+
+      setPromoBalanceKes(latestBalance);
+
       const existing = getUser();
       if (existing) {
         setAuth(token || '', null, {
           ...existing,
           fullName: form.fullName.trim(),
           phone: form.phone.trim(),
-        });
+          promoBalanceKes: latestBalance,
+        } as typeof existing);
       }
 
       toast.success(
@@ -315,9 +481,17 @@ function ProfileContent() {
         <h1 className="heading-display heading-md text-brand-gradient mb-3">
           {tr('profile.title', 'My Profile')}
         </h1>
-        <p className="text-slate-500 dark:text-slate-400 mb-8 transition-colors">
-          {tr('profile.subtitle', 'Update your personal information.')}
+        <p className="text-slate-500 dark:text-slate-400 mb-6 transition-colors">
+          {tr(
+            'profile.subtitle',
+            'Update your personal information and check your account balance.',
+          )}
         </p>
+
+        <AccountBalanceCard
+          balanceKes={promoBalanceKes}
+          formattedBalance={formattedBalance}
+        />
 
         <ProfileDetailsForm
           form={form}

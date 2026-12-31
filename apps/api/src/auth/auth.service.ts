@@ -28,6 +28,11 @@ export class AuthService {
     private email: EmailService,
   ) {}
 
+  private normalizeBalance(value: unknown): number {
+    const num = typeof value === 'number' ? value : Number(value ?? 0);
+    return Number.isFinite(num) ? num : 0;
+  }
+
   /* ============================================
      REGISTER
   ============================================ */
@@ -45,9 +50,8 @@ export class AuthService {
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(dto.password, salt);
 
-    // Generate a 6-digit OTP
     const otp = randomInt(100000, 1000000).toString();
-    const expires = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+    const expires = new Date(Date.now() + 10 * 60 * 1000);
 
     const user = await this.prisma.user.create({
       data: {
@@ -62,9 +66,12 @@ export class AuthService {
       },
     });
 
-    // Try to send email — but NEVER delete the user if it fails
     try {
-      await this.email.send({ to: user.email, subject: `Your ShereheConnect verification code: ${otp}`, html: `<p>Hi ${user.fullName},</p><p>Your verification code is <strong>${otp}</strong>. It expires in 10 minutes.</p>` });
+      await this.email.send({
+        to: user.email,
+        subject: `Your ShereheConnect verification code: ${otp}`,
+        html: `<p>Hi ${user.fullName},</p><p>Your verification code is <strong>${otp}</strong>. It expires in 10 minutes.</p>`,
+      });
     } catch (error: any) {
       this.logger.warn(
         `Could not send verification email for ${user.email} — user still created. Reason: ${error?.message}`,
@@ -78,6 +85,7 @@ export class AuthService {
         phone: user.phone,
         fullName: user.fullName,
         role: user.role,
+        promoBalanceKes: this.normalizeBalance(user.promoBalanceKes),
       },
       message: 'Verification code sent. Please verify your email.',
       requiresVerification: true,
@@ -128,6 +136,7 @@ export class AuthService {
         role: user.role,
         status: user.status,
         emailVerified: user.emailVerified,
+        promoBalanceKes: this.normalizeBalance(user.promoBalanceKes),
         suspensionReason,
       },
       accessToken,
@@ -224,7 +233,11 @@ export class AuthService {
     });
 
     try {
-      await this.email.send({ to: user.email, subject: `Your ShereheConnect verification code: ${otp}`, html: `<p>Hi ${user.fullName},</p><p>Your verification code is <strong>${otp}</strong>. It expires in 10 minutes.</p>` });
+      await this.email.send({
+        to: user.email,
+        subject: `Your ShereheConnect verification code: ${otp}`,
+        html: `<p>Hi ${user.fullName},</p><p>Your verification code is <strong>${otp}</strong>. It expires in 10 minutes.</p>`,
+      });
     } catch (error: any) {
       this.logger.warn(`Could not resend email to ${email}: ${error?.message}`);
     }
@@ -246,6 +259,29 @@ export class AuthService {
   /* ============================================
      PROFILE & SECURITY
   ============================================ */
+  async getProfile(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: { organizerProfile: true },
+    });
+    if (!user || user.status === 'DELETED') {
+      throw new NotFoundException('User not found');
+    }
+
+    return {
+      user: {
+        id: user.id,
+        email: user.email,
+        phone: user.phone,
+        fullName: user.fullName,
+        role: user.role,
+        status: user.status,
+        emailVerified: user.emailVerified,
+        promoBalanceKes: this.normalizeBalance(user.promoBalanceKes),
+      },
+    };
+  }
+
   async updateProfile(userId: string, dto: UpdateProfileDto) {
     const user = await this.prisma.user.update({
       where: { id: userId },
@@ -253,7 +289,14 @@ export class AuthService {
     });
     return {
       message: 'Profile updated',
-      user: { id: user.id, fullName: user.fullName },
+      user: {
+        id: user.id,
+        email: user.email,
+        phone: user.phone,
+        fullName: user.fullName,
+        role: user.role,
+        promoBalanceKes: this.normalizeBalance(user.promoBalanceKes),
+      },
     };
   }
 

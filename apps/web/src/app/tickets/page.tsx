@@ -21,10 +21,13 @@ export interface TicketPassEntry {
 }
 
 function extractTicketsForBooking(booking: BookingRecord): BookingETicket[] {
-  if (Array.isArray(booking.eTickets) && booking.eTickets.length > 0) {
-    return booking.eTickets;
-  }
-  return booking.eTicket ? [booking.eTicket] : [];
+  const raw =
+    Array.isArray(booking.eTickets) && booking.eTickets.length > 0
+      ? booking.eTickets
+      : booking.eTicket
+        ? [booking.eTicket]
+        : [];
+  return raw.filter((ticket) => ticket.status !== 'REVOKED');
 }
 
 interface TicketPassInspectorProps {
@@ -320,9 +323,10 @@ function TicketsContent() {
         const preferredBooking = preferredBookingId
           ? issued.find((b) => b.id === preferredBookingId)
           : undefined;
-        const initialTicket = extractTicketsForBooking(
-          preferredBooking ?? issued[0] ?? ({} as BookingRecord),
-        )[0];
+        const targetBooking = preferredBooking ?? issued[0];
+        const initialTicket = targetBooking
+          ? extractTicketsForBooking(targetBooking)[0]
+          : undefined;
 
         if (initialTicket?.ticketCode) {
           setSelectedTicketCode(initialTicket.ticketCode);

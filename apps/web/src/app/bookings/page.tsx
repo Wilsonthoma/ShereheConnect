@@ -164,17 +164,21 @@ function BookingCard({
     t('bookings.card.expiredSuffix'),
   );
 
+  const tickets = getBookingTickets(booking);
+  const hasScannedTicket = tickets.some((ticket) => ticket.status === 'SCANNED');
+  const hasPendingChange = (booking.sourceChanges?.length ?? 0) > 0;
+
   const canCancel =
     booking.status === 'PENDING' ||
     booking.status === 'PAYMENT_RECEIVED' ||
-    verificationTimedOut;
+    verificationTimedOut ||
+    (booking.status === 'CONFIRMED' && !hasScannedTicket && !hasPendingChange);
 
-  const tickets = getBookingTickets(booking);
   const canChangeEvent =
     booking.status === 'CONFIRMED' &&
     tickets.length > 0 &&
     tickets.every((ticket) => ticket.status === 'ISSUED') &&
-    (booking.sourceChanges?.length ?? 0) === 0;
+    !hasPendingChange;
   const isGroup = Boolean(booking.ticketTier.isGroupSubgroup);
   const occupants =
     typeof booking.occupantsCount === 'number' && booking.occupantsCount > 0
@@ -288,6 +292,12 @@ function BookingCard({
           </p>
         </div>
       </div>
+
+      {booking.status === 'CONFIRMED' && canCancel && (
+        <p className="text-xs text-slate-500 dark:text-slate-300">
+          Cancelling a confirmed booking credits your paid value to your account balance for future events (no cash refunds).
+        </p>
+      )}
 
       {isVerifying && !verificationTimedOut && (
         <div className="rounded-xl bg-amber-50 dark:bg-amber-950/20 border border-amber-300/60 dark:border-amber-800/60 p-3.5 text-xs space-y-1">

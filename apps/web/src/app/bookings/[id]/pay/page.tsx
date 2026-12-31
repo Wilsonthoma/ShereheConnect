@@ -109,7 +109,7 @@ export default function BookingPaymentPage() {
         if (
           latest.status === 'CONFIRMED' ||
           latest.status === 'CHECKED_IN' ||
-          latest.totalAmountKes === 0
+          latest.amountDueKes === 0
         ) {
           router.replace(`/tickets?bookingId=${encodeURIComponent(bookingId)}`);
         }
@@ -265,7 +265,8 @@ export default function BookingPaymentPage() {
           setCheckoutRequestId(null);
           void refreshPaymentEvents();
           setError(
-            status.failureReason || 'M-Pesa did not complete this payment. You can try again.',
+            status.failureReason ||
+              'M-Pesa prompt did not complete within 60 seconds. You can send a new prompt while your 5-minute hold is active.',
           );
         }
       } catch (pollError: unknown) {
@@ -317,7 +318,7 @@ export default function BookingPaymentPage() {
       setStkStatus('PENDING');
       toast.info(
         'Payment prompt sent',
-        result.customerMessage || 'Check your phone and enter your M-Pesa PIN.',
+        result.customerMessage || 'Check your phone and enter your M-Pesa PIN within 60 seconds.',
       );
     } catch (initiationError: unknown) {
       if (initiationError instanceof BookingsApiError && initiationError.status === 401) {
@@ -399,7 +400,7 @@ export default function BookingPaymentPage() {
     success ||
     booking.status === 'CONFIRMED' ||
     booking.status === 'CHECKED_IN' ||
-    booking.totalAmountKes === 0
+    booking.amountDueKes === 0
   ) {
     return (
       <AttendeePageShell maxWidthClass="max-w-md">
@@ -425,23 +426,25 @@ export default function BookingPaymentPage() {
   }
 
   const remainingMs = Math.max(0, new Date(booking.expiresAt).getTime() - now);
+  const payableAmountKes =
+    typeof booking.amountDueKes === 'number' && booking.amountDueKes > 0
+      ? booking.amountDueKes
+      : booking.totalAmountKes;
   const isTerminal =
     booking.status === 'CANCELLED' ||
     booking.status === 'EXPIRED' ||
-    booking.status === 'FAILED' ||
     ((booking.status === 'PENDING' ||
       booking.status === 'PENDING_VERIFICATION') &&
+      now > 0 &&
       remainingMs <= 0);
-  const amount = `KES ${new Intl.NumberFormat(locale).format(booking.totalAmountKes)}`;
+  const amount = `KES ${new Intl.NumberFormat(locale).format(payableAmountKes)}`;
   const backHref = `/events/${encodeURIComponent(booking.event.slug)}`;
   const normalizedPhone = normalizeKenyanPhone(stkPhone);
   const phoneValid = isValidKenyanMpesaPhone(normalizedPhone);
   const stkError =
     stkStatus === 'MISMATCHED'
       ? t('bookingPay.status.mismatched')
-      : stkStatus === 'FAILED'
-        ? t('bookingPay.status.failed')
-        : error;
+      : error;
 
   return (
     <AttendeePageShell maxWidthClass="max-w-2xl">
@@ -491,6 +494,15 @@ export default function BookingPaymentPage() {
             </span>
             <span className="text-lg font-bold text-slate-900 dark:text-white">{amount}</span>
           </div>
+          {!isTerminal && (
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              5-minute reservation hold remaining:{' '}
+              <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
+                {remainingHold(booking.expiresAt, now)}
+              </span>{' '}
+              · Each M-Pesa prompt stays active for ~60 seconds.
+            </p>
+          )}
         </section>
 
         {isTerminal ? (
@@ -499,11 +511,9 @@ export default function BookingPaymentPage() {
               <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
               <div>
                 <h2 className="font-bold text-slate-900 dark:text-white">
-                  {booking.status === 'EXPIRED'
-                    ? t('bookingPay.expired.title')
-                    : booking.status === 'CANCELLED'
-                      ? 'This booking was cancelled'
-                      : t('bookingPay.expired.title')}
+                  {booking.status === 'CANCELLED'
+                    ? 'This booking was cancelled'
+                    : t('bookingPay.expired.title')}
                 </h2>
                 <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
                   {booking.status === 'CANCELLED'
@@ -562,7 +572,9 @@ export default function BookingPaymentPage() {
                     {t('bookingPay.pay.heading', { amount })}
                   </h2>
                   <p className="mt-1 text-sm text-slate-500 dark:text-slate-300">
-                    {t('bookingPay.pay.helper')}
+                    {stkStatus === 'FAILED'
+                      ? 'Your previous M-Pesa prompt timed out or was cancelled. Your 5-minute reservation is still active—send a new prompt below.'
+                      : t('bookingPay.pay.helper')}
                   </p>
                 </div>
 
@@ -591,6 +603,8 @@ export default function BookingPaymentPage() {
                         <Loader2 className="h-4 w-4 animate-spin" />
                         {t('bookingPay.pay.sending')}
                       </>
+                    ) : stkStatus === 'FAILED' ? (
+                      `Retry M-Pesa Prompt (${amount})`
                     ) : (
                       t('bookingPay.pay.cta', { amount })
                     )}
@@ -626,7 +640,7 @@ export default function BookingPaymentPage() {
                         ? t('bookingPay.status.confirmed')
                         : item.eventType.includes('FAIL') ||
                             item.eventType.includes('REJECT')
-                          ? 'Payment could not be completed'
+                          ? 'Payment prompt did not complete'
                           : 'Payment update'}
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
