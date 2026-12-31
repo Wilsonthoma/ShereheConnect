@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   NotFoundException,
   Param,
   Patch,
@@ -19,6 +21,7 @@ import { PayoutFilterDto } from './dto/payout-filter.dto';
 import { UpdatePayoutMethodDto } from './dto/update-payout-method.dto';
 import { SetPayoutSettingDto } from './dto/set-payout-setting.dto';
 import { MarkManualPayoutDto } from './dto/mark-manual-payout.dto';
+import { ReconcilePayoutDto } from './dto/reconcile-payout.dto';
 
 interface AuthenticatedRequest {
   user: { id: string };
@@ -115,6 +118,28 @@ export class PayoutsController {
 
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('ADMIN')
+  @Post('admin/payouts/:id/confirm-paid')
+  confirmPaid(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() body: ReconcilePayoutDto,
+  ) {
+    return this.payouts.confirmPayoutPaid(req.user.id, id, body.reference);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN')
+  @Post('admin/payouts/:id/confirm-not-paid')
+  confirmNotPaid(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() body: ReconcilePayoutDto,
+  ) {
+    return this.payouts.confirmPayoutNotPaid(req.user.id, id, body.reference);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN')
   @Post('admin/settings')
   setSetting(@Body() body: SetPayoutSettingDto) {
     return this.payouts.setSetting(body.key, body.value);
@@ -128,6 +153,7 @@ export class PayoutsController {
   }
 
   @Post('payments/b2c/callback/:callbackSecret')
+  @HttpCode(HttpStatus.OK)
   b2cCallback(
     @Param('callbackSecret') callbackSecret: string,
     @Body() payload: unknown,
@@ -136,6 +162,7 @@ export class PayoutsController {
   }
 
   @Post('payments/b2c/timeout/:callbackSecret')
+  @HttpCode(HttpStatus.OK)
   b2cTimeout(
     @Param('callbackSecret') callbackSecret: string,
     @Body() payload: unknown,

@@ -99,8 +99,12 @@ export default function BookingPaymentPage() {
         const pendingStkPayment = latest.payments?.find(
           (payment) =>
             payment.method === 'MPESA_STK' &&
-            payment.status === 'PENDING' &&
-            Boolean(payment.checkoutRequestId),
+            [
+              'PENDING',
+              'PENDING_REVIEW',
+              'MISMATCHED',
+              'FAILED',
+            ].includes(payment.status),
         );
         setCheckoutRequestId(pendingStkPayment?.checkoutRequestId ?? null);
         setStkStatus(
@@ -264,10 +268,12 @@ export default function BookingPaymentPage() {
         } else if (status.status === 'FAILED' || status.status === 'MISMATCHED') {
           setCheckoutRequestId(null);
           void refreshPaymentEvents();
-          setError(
-            status.failureReason ||
-              'M-Pesa prompt did not complete within 60 seconds. You can send a new prompt while your 5-minute hold is active.',
-          );
+          if (status.status === 'FAILED') {
+            setError(
+              status.failureReason ||
+                'M-Pesa confirmed that the payment did not complete. You can send a new prompt while your 5-minute hold is active.',
+            );
+          }
         }
       } catch (pollError: unknown) {
         if (!active) return;
@@ -310,16 +316,19 @@ export default function BookingPaymentPage() {
     }
     setInitiatingStk(true);
     setError(null);
-    setStkStatus(null);
     try {
       const result = await bookingsApi.initiateTicketStkPush(bookingId, normalized);
       setStkPhone(normalized);
       setCheckoutRequestId(result.checkoutRequestId);
-      setStkStatus('PENDING');
-      toast.info(
-        'Payment prompt sent',
-        result.customerMessage || 'Check your phone and enter your M-Pesa PIN within 60 seconds.',
-      );
+      setStkStatus(result.status);
+      if (result.status === 'PENDING_REVIEW') {
+        toast.warning('Payment needs verification', result.customerMessage);
+      } else {
+        toast.info(
+          'Payment prompt sent',
+          result.customerMessage || 'Check your phone and enter your M-Pesa PIN within 60 seconds.',
+        );
+      }
     } catch (initiationError: unknown) {
       if (initiationError instanceof BookingsApiError && initiationError.status === 401) {
         router.replace(
@@ -441,6 +450,10 @@ export default function BookingPaymentPage() {
   const backHref = `/events/${encodeURIComponent(booking.event.slug)}`;
   const normalizedPhone = normalizeKenyanPhone(stkPhone);
   const phoneValid = isValidKenyanMpesaPhone(normalizedPhone);
+  const stkPaymentUnresolved =
+    stkStatus === 'PENDING' ||
+    stkStatus === 'PENDING_REVIEW' ||
+    stkStatus === 'MISMATCHED';
   const stkError =
     stkStatus === 'MISMATCHED'
       ? t('bookingPay.status.mismatched')
@@ -516,34 +529,52 @@ export default function BookingPaymentPage() {
                     : t('bookingPay.expired.title')}
                 </h2>
                 <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
-                  {booking.status === 'CANCELLED'
-                    ? 'Reserve again to get a new payment reference.'
-                    : t('bookingPay.expired.body')}
+                  {stkPaymentUnresolved
+                    ? t('bookingPay.status.reviewExpired')
+                    : booking.status === 'CANCELLED'
+                      ? 'Reserve again to get a new payment reference.'
+                      : t('bookingPay.expired.body')}
                 </p>
-                <Link href={backHref}>
-                  <Button type="button" variant="primary" className="mt-4">
-                    <RotateCcw className="h-4 w-4" />
-                    {t('bookingPay.expired.cta')}
-                  </Button>
-                </Link>
+                {!stkPaymentUnresolved && (
+                  <Link href={backHref}>
+                    <Button type="button" variant="primary" className="mt-4">
+                      <RotateCcw className="h-4 w-4" />
+                      {t('bookingPay.expired.cta')}
+                    </Button>
+                  </Link>
+                )}
               </div>
             </div>
           </section>
         ) : (
           <div className="space-y-4">
-            {checkoutRequestId ? (
+            {checkoutRequestId ||
+            stkStatus === 'PENDING_REVIEW' ||
+            stkStatus === 'MISMATCHED' ? (
               <section
                 aria-live="polite"
                 className="rounded-2xl border border-amber-200 bg-amber-50 p-5 dark:border-amber-900/50 dark:bg-amber-950/30"
               >
                 <div className="flex items-start gap-3">
-                  <Loader2 className="mt-0.5 h-5 w-5 shrink-0 animate-spin text-[#1A8CC4] dark:text-[#29ABE2]" />
+                  {stkStatus === 'PENDING_REVIEW' ||
+                  stkStatus === 'MISMATCHED' ? (
+                    <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700 dark:text-amber-400" />
+                  ) : (
+                    <Loader2 className="mt-0.5 h-5 w-5 shrink-0 animate-spin text-[#1A8CC4] dark:text-[#29ABE2]" />
+                  )}
                   <div className="min-w-0 flex-1">
                     <h2 className="font-semibold text-slate-900 dark:text-white">
-                      {t('bookingPay.status.waiting')}
+                      {stkStatus === 'PENDING_REVIEW' ||
+                      stkStatus === 'MISMATCHED'
+                        ? t('bookingPay.status.review')
+                        : t('bookingPay.status.waiting')}
                     </h2>
                     <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
-                      {t('bookingPay.status.waitingBody')}
+                      {stkStatus === 'PENDING_REVIEW'
+                        ? t('bookingPay.status.reviewBody')
+                        : stkStatus === 'MISMATCHED'
+                          ? t('bookingPay.status.mismatchBody')
+                          : t('bookingPay.status.waitingBody')}
                     </p>
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
                       <span className="font-mono text-sm text-amber-700 dark:text-amber-400">
@@ -573,7 +604,7 @@ export default function BookingPaymentPage() {
                   </h2>
                   <p className="mt-1 text-sm text-slate-500 dark:text-slate-300">
                     {stkStatus === 'FAILED'
-                      ? 'Your previous M-Pesa prompt timed out or was cancelled. Your 5-minute reservation is still active—send a new prompt below.'
+                      ? 'M-Pesa confirmed that your previous prompt did not complete. Your reservation is still active—send a new prompt below.'
                       : t('bookingPay.pay.helper')}
                   </p>
                 </div>

@@ -144,11 +144,12 @@ export type TicketStkStatus = 'PENDING' | 'PENDING_REVIEW' | 'SUCCESS' | 'FAILED
 
 export interface TicketStkInitiationResponse {
   paymentId: string;
-  checkoutRequestId: string;
-  merchantRequestId: string;
+  checkoutRequestId: string | null;
+  merchantRequestId: string | null;
   amountKes: number;
   customerMessage: string;
   phoneNumber: string;
+  status: TicketStkStatus;
   promptWindowSeconds?: number;
   reservationExpiresAt?: string;
 }

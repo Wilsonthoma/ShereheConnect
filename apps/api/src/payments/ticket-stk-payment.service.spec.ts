@@ -1,7 +1,7 @@
 import { BookingsService } from '../bookings/bookings.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { DarajaService } from './daraja.service';
+import { DarajaService, StkPushOutcomeUnknownError } from './daraja.service';
 import { TicketStkPaymentService } from './ticket-stk-payment.service';
 
 describe('TicketStkPaymentService', () => {
@@ -16,13 +16,19 @@ describe('TicketStkPaymentService', () => {
     createdAt: new Date(),
   };
   const txMock = {
-    payment: { updateMany: jest.fn() },
+    payment: {
+      findFirst: jest.fn(),
+      findUnique: jest.fn(),
+      create: jest.fn(),
+      updateMany: jest.fn(),
+    },
     paymentEvent: { create: jest.fn() },
     mpesaLedgerTransaction: {
       findUnique: jest.fn(),
       upsert: jest.fn(),
     },
-    booking: { update: jest.fn() },
+    booking: { findUnique: jest.fn(), update: jest.fn() },
+    $queryRaw: jest.fn(),
   };
   const prismaMock = {
     payment: { findFirst: jest.fn(), create: jest.fn() },
@@ -68,9 +74,21 @@ describe('TicketStkPaymentService', () => {
       .mockResolvedValueOnce({ ...payment, createdAt: new Date() })
       .mockResolvedValueOnce(null);
     txMock.payment.updateMany.mockResolvedValue({ count: 1 });
+    txMock.payment.findUnique.mockResolvedValue({ status: 'PENDING' });
     txMock.paymentEvent.create.mockResolvedValue({});
+    txMock.payment.create.mockResolvedValue({ id: 'payment-1' });
+    txMock.payment.findFirst.mockResolvedValue(null);
+    txMock.$queryRaw.mockResolvedValue([]);
     txMock.mpesaLedgerTransaction.findUnique.mockResolvedValue(null);
     txMock.mpesaLedgerTransaction.upsert.mockResolvedValue({});
+    txMock.booking.findUnique.mockResolvedValue({
+      id: 'booking-1',
+      attendeeId: 'user-1',
+      bookingReference: 'SHC-1001',
+      amountDueKes: 1000,
+      status: 'PENDING',
+      expiresAt: new Date(Date.now() + 30_000),
+    });
     txMock.booking.update.mockResolvedValue({});
     prismaMock.booking.findUnique.mockResolvedValue({ attendeeId: 'user-1' });
     bookingsMock.confirmBookingPayment.mockResolvedValue({});
@@ -86,86 +104,134 @@ describe('TicketStkPaymentService', () => {
   });
 
   it('starts central STK for an in-hold booking in the legacy verification state', async () => {
-    prismaMock.booking.findUnique.mockResolvedValueOnce({
+    txMock.booking.findUnique.mockResolvedValueOnce({
       id: 'booking-1',
       attendeeId: 'user-1',
       bookingReference: 'SHC-1001',
       amountDueKes: 1000,
       status: 'PENDING_VERIFICATION',
       expiresAt: new Date(Date.now() + 30_000),
-      event: { title: 'Community Concert' },
     });
-    prismaMock.payment.findFirst.mockReset().mockResolvedValueOnce(null);
+    txMock.payment.findFirst
+      .mockReset()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null);
     darajaMock.formatMsisdn.mockReturnValue('254712345678');
     darajaMock.initiateStkPush.mockResolvedValue({
       CheckoutRequestID: 'checkout-1',
       MerchantRequestID: 'merchant-1',
       CustomerMessage: 'Prompt sent',
     });
-    prismaMock.payment.create.mockResolvedValue({ id: 'payment-1' });
-    prismaMock.paymentEvent.create.mockResolvedValue({});
+    txMock.payment.create.mockResolvedValue({ id: 'payment-1' });
 
     await expect(
       service.initiate('user-1', 'booking-1', '0712345678'),
     ).resolves.toMatchObject({
       paymentId: 'payment-1',
       checkoutRequestId: 'checkout-1',
+      status: 'PENDING',
       promptWindowSeconds: 60,
     });
   });
 
-  it('expires a stale 60-second STK prompt and starts a new one while the 5-minute hold is active', async () => {
+  it('reuses an active M-Pesa prompt instead of issuing a duplicate', async () => {
+    txMock.payment.findFirst.mockReset().mockResolvedValueOnce({
+      ...payment,
+      createdAt: new Date(),
+      failureReason: null,
+      merchantRequestId: 'merchant-existing',
+    });
+
+    await expect(
+      service.initiate('user-1', 'booking-1', '0712345678'),
+    ).resolves.toMatchObject({
+      paymentId: 'payment-1',
+      checkoutRequestId: 'checkout-1',
+      merchantRequestId: 'merchant-existing',
+      status: 'PENDING',
+    });
+
+    expect(txMock.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(darajaMock.initiateStkPush).not.toHaveBeenCalled();
+    expect(txMock.payment.create).not.toHaveBeenCalled();
+  });
+
+  it('keeps a stale prompt under review instead of starting a second prompt', async () => {
     const reservationExpiresAt = new Date(Date.now() + 3 * 60_000);
-    prismaMock.booking.findUnique.mockResolvedValueOnce({
+    txMock.booking.findUnique.mockResolvedValueOnce({
       id: 'booking-1',
       attendeeId: 'user-1',
       bookingReference: 'SHC-1001',
       amountDueKes: 1000,
       status: 'PENDING',
       expiresAt: reservationExpiresAt,
-      event: { title: 'Community Concert' },
     });
-    prismaMock.payment.findFirst.mockReset().mockResolvedValueOnce({
+    txMock.payment.findFirst.mockReset().mockResolvedValueOnce({
       id: 'payment-old',
       bookingId: 'booking-1',
       status: 'PENDING',
       createdAt: new Date(Date.now() - 65_000),
+      failureReason: null,
       checkoutRequestId: 'checkout-old',
       merchantRequestId: 'merchant-old',
       amountKes: 1000,
       mpesaPhone: '254712345678',
     });
-    darajaMock.formatMsisdn.mockReturnValue('254712345678');
-    darajaMock.initiateStkPush.mockResolvedValueOnce({
-      CheckoutRequestID: 'checkout-retry',
-      MerchantRequestID: 'merchant-retry',
-      CustomerMessage: 'Prompt sent again',
-    });
-    prismaMock.payment.create.mockResolvedValueOnce({ id: 'payment-retry' });
 
     await expect(
       service.initiate('user-1', 'booking-1', '0712345678'),
     ).resolves.toMatchObject({
-      paymentId: 'payment-retry',
-      checkoutRequestId: 'checkout-retry',
-      customerMessage: 'Prompt sent again',
+      paymentId: 'payment-old',
+      checkoutRequestId: 'checkout-old',
+      status: 'PENDING_REVIEW',
+      customerMessage: expect.stringContaining('Do not send another prompt'),
     });
 
     expect(txMock.payment.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: 'payment-old', status: 'PENDING' },
-        data: expect.objectContaining({ status: 'FAILED' }),
+        where: {
+          id: 'payment-old',
+          OR: expect.arrayContaining([
+            { status: 'PENDING' },
+            expect.objectContaining({ status: 'FAILED' }),
+          ]),
+        },
+        data: expect.objectContaining({ status: 'PENDING_REVIEW' }),
       }),
     );
-    expect(bookingsMock.failPendingBookingChange).toHaveBeenCalledWith(
-      'booking-1',
-      txMock,
-      expect.stringContaining('60s'),
-    );
-    expect(darajaMock.initiateStkPush).toHaveBeenCalledTimes(1);
+    expect(bookingsMock.failPendingBookingChange).not.toHaveBeenCalled();
+    expect(darajaMock.initiateStkPush).not.toHaveBeenCalled();
+    expect(txMock.payment.create).not.toHaveBeenCalled();
   });
 
-  it('marks an expired 60-second prompt as FAILED in getStatus and allows retry while in hold', async () => {
+  it('records an unknown initiation result as review and never offers another prompt', async () => {
+    darajaMock.formatMsisdn.mockReturnValue('254712345678');
+    darajaMock.initiateStkPush.mockRejectedValue(
+      new StkPushOutcomeUnknownError(),
+    );
+
+    await expect(
+      service.initiate('user-1', 'booking-1', '0712345678'),
+    ).resolves.toMatchObject({
+      paymentId: 'payment-1',
+      checkoutRequestId: null,
+      status: 'PENDING_REVIEW',
+      customerMessage: expect.stringContaining('Do not send another prompt'),
+    });
+
+    expect(txMock.payment.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: 'PENDING' }),
+      }),
+    );
+    expect(txMock.payment.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: 'PENDING_REVIEW' }),
+      }),
+    );
+  });
+
+  it('marks an expired 60-second prompt as pending review and does not allow retry', async () => {
     prismaMock.payment.findFirst.mockReset().mockResolvedValueOnce({
       id: 'payment-old',
       bookingId: 'booking-1',
@@ -190,11 +256,23 @@ describe('TicketStkPaymentService', () => {
     ).resolves.toMatchObject({
       paymentId: 'payment-old',
       checkoutRequestId: 'checkout-old',
-      status: 'FAILED',
+      status: 'PENDING_REVIEW',
       bookingStatus: 'PENDING',
-      canRetryPayment: true,
+      canRetryPayment: false,
       promptWindowSeconds: 60,
     });
+    expect(txMock.payment.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          id: 'payment-old',
+          OR: expect.arrayContaining([
+            { status: 'PENDING' },
+            expect.objectContaining({ status: 'FAILED' }),
+          ]),
+        },
+        data: expect.objectContaining({ status: 'PENDING_REVIEW' }),
+      }),
+    );
   });
 
   it('allocates successful STK receipts and confirms the booking atomically', async () => {
@@ -225,6 +303,88 @@ describe('TicketStkPaymentService', () => {
       'booking-1',
       txMock,
     );
+  });
+
+  it('processes a delayed success callback for a prompt already under review', async () => {
+    prismaMock.payment.findFirst
+      .mockReset()
+      .mockResolvedValueOnce({
+        ...payment,
+        status: 'PENDING_REVIEW',
+        createdAt: new Date(Date.now() - 65_000),
+      })
+      .mockResolvedValueOnce(null);
+
+    await expect(
+      service.handleStkCallback(successPayload, 'checkout-1'),
+    ).resolves.toEqual({ ResultCode: 0, ResultDesc: 'Success' });
+
+    expect(txMock.payment.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: 'payment-1',
+          OR: expect.arrayContaining([
+            expect.objectContaining({
+              status: { in: ['PENDING', 'PENDING_REVIEW'] },
+            }),
+          ]),
+        }),
+        data: expect.objectContaining({ status: 'SUCCESS' }),
+      }),
+    );
+    expect(bookingsMock.confirmBookingPayment).toHaveBeenCalledWith(
+      'booking-1',
+      txMock,
+    );
+  });
+
+  it('accepts a late success callback for a timeout previously marked failed', async () => {
+    prismaMock.payment.findFirst
+      .mockReset()
+      .mockResolvedValueOnce({
+        ...payment,
+        status: 'FAILED',
+        failureReason: 'M-Pesa STK prompt window (60s) expired',
+      })
+      .mockResolvedValueOnce(null);
+
+    await expect(
+      service.handleStkCallback(successPayload, 'checkout-1'),
+    ).resolves.toEqual({ ResultCode: 0, ResultDesc: 'Success' });
+
+    expect(txMock.payment.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: 'payment-1',
+          OR: expect.arrayContaining([
+            expect.objectContaining({
+              status: 'FAILED',
+              failureReason: {
+                startsWith: 'M-Pesa STK prompt window',
+              },
+            }),
+          ]),
+        }),
+        data: expect.objectContaining({ status: 'SUCCESS' }),
+      }),
+    );
+  });
+
+  it('rejects callbacks whose checkout id does not match the payment being handled', async () => {
+    await expect(
+      service.handleStkCallback(
+        {
+          Body: {
+            stkCallback: {
+              ...successPayload.Body.stkCallback,
+              CheckoutRequestID: 'another-checkout',
+            },
+          },
+        },
+        'checkout-1',
+      ),
+    ).rejects.toThrow('does not match the payment');
+    expect(prismaMock.payment.findFirst).not.toHaveBeenCalled();
   });
 
   it('records an amount mismatch without issuing tickets', async () => {

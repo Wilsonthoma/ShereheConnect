@@ -15,6 +15,20 @@ export interface StkPushResponse {
   CustomerMessage: string;
 }
 
+export class StkPushOutcomeUnknownError extends Error {
+  constructor() {
+    super('The M-Pesa STK initiation outcome could not be confirmed.');
+    this.name = StkPushOutcomeUnknownError.name;
+  }
+}
+
+export class B2cPushOutcomeUnknownError extends Error {
+  constructor() {
+    super('The M-Pesa B2C initiation outcome could not be confirmed.');
+    this.name = B2cPushOutcomeUnknownError.name;
+  }
+}
+
 export interface B2cPushResponse {
   ConversationID: string;
   OriginatorConversationID: string;
@@ -206,37 +220,45 @@ export class DarajaService {
     );
     const msisdn = this.formatMsisdn(params.phoneNumber);
 
-    const res = await fetch(`${this.baseUrl}/mpesa/stkpush/v1/processrequest`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        BusinessShortCode: shortCode,
-        Password: password,
-        Timestamp: timestamp,
-        TransactionType: 'CustomerPayBillOnline',
-        Amount: Math.round(params.amountKes),
-        PartyA: msisdn,
-        PartyB: shortCode,
-        PhoneNumber: msisdn,
-        CallBackURL: callbackUrl,
-        AccountReference: params.accountReference.slice(0, 12),
-        TransactionDesc: params.transactionDesc.slice(0, 13),
-      }),
-      signal: AbortSignal.timeout(15_000),
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}/mpesa/stkpush/v1/processrequest`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          BusinessShortCode: shortCode,
+          Password: password,
+          Timestamp: timestamp,
+          TransactionType: 'CustomerPayBillOnline',
+          Amount: Math.round(params.amountKes),
+          PartyA: msisdn,
+          PartyB: shortCode,
+          PhoneNumber: msisdn,
+          CallBackURL: callbackUrl,
+          AccountReference: params.accountReference.slice(0, 12),
+          TransactionDesc: params.transactionDesc.slice(0, 13),
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      throw new StkPushOutcomeUnknownError();
+    }
 
-    const rawText = await res.text();
+    let rawText: string;
+    try {
+      rawText = await res.text();
+    } catch {
+      throw new StkPushOutcomeUnknownError();
+    }
     let data: Record<string, any> = {};
     try {
       data = rawText ? (JSON.parse(rawText) as Record<string, any>) : {};
     } catch {
-      this.logger.error(`Non-JSON STK response (${res.status}): ${rawText}`);
-      throw new InternalServerErrorException(
-        'Invalid response from M-Pesa STK gateway.',
-      );
+      this.logger.error(`Non-JSON STK response (${res.status}).`);
+      throw new StkPushOutcomeUnknownError();
     }
 
     if (!res.ok || data.ResponseCode !== '0') {
@@ -246,6 +268,14 @@ export class DarajaService {
           data.ResponseDescription ||
           'M-Pesa STK Push initiation failed.',
       );
+    }
+
+    if (
+      typeof data.CheckoutRequestID !== 'string' ||
+      typeof data.MerchantRequestID !== 'string' ||
+      typeof data.CustomerMessage !== 'string'
+    ) {
+      throw new StkPushOutcomeUnknownError();
     }
 
     return data as StkPushResponse;
@@ -258,9 +288,11 @@ export class DarajaService {
     occasion?: string;
     resultUrl: string;
     timeoutUrl: string;
+    originatorConversationId?: string;
   }): Promise<B2cPushResponse> {
     const token = await this.getAccessToken();
-    const originatorConversationId = randomUUID();
+    const originatorConversationId =
+      params.originatorConversationId ?? randomUUID();
     const requestBody: Record<string, string | number> = {
       OriginatorConversationID: originatorConversationId,
       InitiatorName: this.config.getOrThrow<string>('MPESA_B2C_INITIATOR_NAME'),
@@ -278,29 +310,40 @@ export class DarajaService {
     if (params.occasion) {
       requestBody.Occasion = params.occasion.slice(0, 100);
     }
-    const res = await fetch(`${this.baseUrl}/mpesa/b2c/v3/paymentrequest`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(requestBody),
-      signal: AbortSignal.timeout(20_000),
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}/mpesa/b2c/v3/paymentrequest`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(requestBody),
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch {
+      throw new B2cPushOutcomeUnknownError();
+    }
 
-    const rawText = await res.text();
+    let rawText: string;
+    try {
+      rawText = await res.text();
+    } catch {
+      throw new B2cPushOutcomeUnknownError();
+    }
     let data: Record<string, unknown>;
     try {
       const parsed: unknown = rawText ? JSON.parse(rawText) : {};
       data = isRecord(parsed) ? parsed : {};
     } catch {
       this.logger.error(`Non-JSON B2C response (${res.status}): ${rawText}`);
-      throw new InternalServerErrorException(
-        'Invalid response from M-Pesa B2C gateway.',
-      );
+      throw new B2cPushOutcomeUnknownError();
     }
 
-    if (!res.ok || String(data.ResponseCode) !== '0') {
+    if (!res.ok) {
+      throw new B2cPushOutcomeUnknownError();
+    }
+    if (String(data.ResponseCode) !== '0') {
       const errorMessage =
         typeof data.errorMessage === 'string' ? data.errorMessage : undefined;
       const responseDescription =
@@ -317,9 +360,7 @@ export class DarajaService {
       typeof data.ResponseCode !== 'string' ||
       typeof data.ResponseDescription !== 'string'
     ) {
-      throw new InternalServerErrorException(
-        'M-Pesa B2C response is missing conversation details.',
-      );
+      throw new B2cPushOutcomeUnknownError();
     }
     return {
       ConversationID: data.ConversationID,

@@ -6,6 +6,6 @@ export class SetPayoutSettingDto {
   key: string;
 
   @IsString()
-  @Matches(/^\d+$/)
+  @Matches(/^(?:\d+|true|false)$/)
   value: string;
 }

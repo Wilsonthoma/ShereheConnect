@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  HttpCode,
   Param,
   Post,
   Query,
@@ -66,6 +67,7 @@ export class PaymentsController {
   }
 
   @Post('mpesa/callback/:callbackSecret')
+  @HttpCode(200)
   async mpesaCallback(
     @Body() payload: unknown,
     @Param('callbackSecret') callbackSecret: string,
@@ -74,6 +76,7 @@ export class PaymentsController {
   }
 
   @Post('mpesa/callback')
+  @HttpCode(200)
   async mpesaCallbackWithQueryToken(
     @Body() payload: unknown,
     @Query('token') callbackSecret: string,

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -16,9 +17,16 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BookingsService } from '../bookings/bookings.service';
-import { DarajaService } from './daraja.service';
+import {
+  DarajaService,
+  StkPushOutcomeUnknownError,
+  type StkPushResponse,
+} from './daraja.service';
 
 const STK_PROMPT_WINDOW_SECONDS = 60;
+const STK_TIMEOUT_REASON_PREFIX = 'M-Pesa STK prompt window';
+const UNCONFIRMED_PROMPT_MESSAGE =
+  'M-Pesa has not confirmed this payment request. Do not send another prompt or pay again until its status is verified.';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -53,174 +61,377 @@ export class TicketStkPaymentService {
       bookingId: string | null;
       status: PaymentStatus;
       createdAt: Date;
+      failureReason?: string | null;
     },
     now: Date,
+    tx?: Prisma.TransactionClient,
   ): Promise<PaymentStatus> {
-    if (
-      payment.status !== PaymentStatus.PENDING ||
-      !this.isPromptWindowExpired(payment.createdAt, now)
-    ) {
+    const legacyTimedOutFailure =
+      payment.status === PaymentStatus.FAILED &&
+      payment.failureReason?.startsWith(STK_TIMEOUT_REASON_PREFIX);
+    const promptExpired =
+      payment.status === PaymentStatus.PENDING &&
+      this.isPromptWindowExpired(payment.createdAt, now);
+    if (!legacyTimedOutFailure && !promptExpired) {
       return payment.status;
     }
 
-    const reason = `M-Pesa STK prompt window (${STK_PROMPT_WINDOW_SECONDS}s) expired`;
-    await this.prisma.$transaction(async (tx) => {
-      const updated = await tx.payment.updateMany({
-        where: { id: payment.id, status: PaymentStatus.PENDING },
+    const reason = `${STK_TIMEOUT_REASON_PREFIX} (${STK_PROMPT_WINDOW_SECONDS}s) expired; awaiting provider confirmation`;
+    const transition = async (client: Prisma.TransactionClient) => {
+      const updated = await client.payment.updateMany({
+        where: {
+          id: payment.id,
+          OR: [
+            { status: PaymentStatus.PENDING },
+            {
+              status: PaymentStatus.FAILED,
+              failureReason: { startsWith: STK_TIMEOUT_REASON_PREFIX },
+            },
+          ],
+        },
         data: {
-          status: PaymentStatus.FAILED,
+          status: PaymentStatus.PENDING_REVIEW,
           failureReason: reason,
-          processedAt: now,
+          processedAt: null,
         },
       });
-      if (!updated.count) return;
-
-      if (payment.bookingId) {
-        await this.bookings.failPendingBookingChange(
-          payment.bookingId,
-          tx,
-          reason,
-        );
+      if (updated.count) {
+        await client.paymentEvent.create({
+          data: {
+            bookingId: payment.bookingId,
+            paymentId: payment.id,
+            eventType: 'TICKET_STK_PENDING_REVIEW',
+            source: 'STK_CALLBACK',
+            reason,
+            metadata: { promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS },
+          },
+        });
+        return PaymentStatus.PENDING_REVIEW;
       }
-      await tx.paymentEvent.create({
-        data: {
-          bookingId: payment.bookingId,
-          paymentId: payment.id,
-          eventType: 'TICKET_STK_PROMPT_TIMED_OUT',
-          source: 'STK_CALLBACK',
-          reason,
-          metadata: { promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS },
-        },
-      });
-    });
 
-    return PaymentStatus.FAILED;
+      const latest = await client.payment.findUnique({
+        where: { id: payment.id },
+        select: { status: true },
+      });
+      return latest?.status ?? payment.status;
+    };
+    return tx ? transition(tx) : this.prisma.$transaction(transition);
   }
 
   async initiate(userId: string, bookingId: string, phoneNumber: string) {
     const now = new Date();
-    const booking = await this.prisma.booking.findUnique({
-      where: { id: bookingId },
-      select: {
-        id: true,
-        attendeeId: true,
-        bookingReference: true,
-        amountDueKes: true,
-        status: true,
-        expiresAt: true,
-        event: { select: { title: true } },
-      },
-    });
-    if (!booking) throw new NotFoundException('Booking not found.');
-    if (booking.attendeeId !== userId) {
-      throw new ForbiddenException('You do not have access to this booking.');
-    }
-    if (
-      (booking.status !== BookingStatus.PENDING &&
-        booking.status !== BookingStatus.PENDING_VERIFICATION) ||
-      booking.expiresAt <= now
-    ) {
-      throw new BadRequestException(
-        'This 5-minute booking reservation has expired or is no longer payable.',
-      );
-    }
-    if (booking.amountDueKes <= 0) {
-      throw new BadRequestException(
-        'This booking has no remaining payment due.',
-      );
-    }
-
-    const existing = await this.prisma.payment.findFirst({
-      where: {
-        bookingId,
-        paymentType: PaymentType.TICKET_PAYMENT,
-        method: PaymentMethodApi.MPESA_STK,
-        status: PaymentStatus.PENDING,
-        checkoutRequestId: { not: null },
-      },
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        bookingId: true,
-        status: true,
-        createdAt: true,
-        checkoutRequestId: true,
-        merchantRequestId: true,
-        amountKes: true,
-        mpesaPhone: true,
-      },
-    });
-    if (existing?.checkoutRequestId) {
-      const currentStatus = await this.expireStalePromptIfDue(existing, now);
-      if (currentStatus === PaymentStatus.PENDING) {
-        return {
-          paymentId: existing.id,
-          checkoutRequestId: existing.checkoutRequestId,
-          merchantRequestId: existing.merchantRequestId,
-          amountKes: existing.amountKes,
-          customerMessage: 'A payment request is already in progress.',
-          phoneNumber: existing.mpesaPhone,
-          promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
-          reservationExpiresAt: booking.expiresAt,
-        };
-      }
-    }
-
     const formattedPhone = this.daraja.formatMsisdn(phoneNumber);
-    const stkResponse = await this.daraja.initiateStkPush({
-      phoneNumber: formattedPhone,
-      amountKes: booking.amountDueKes,
-      accountReference: booking.bookingReference,
-      transactionDesc: `Tickets ${booking.bookingReference}`.slice(0, 100),
-    });
+    const reservation = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        WITH booking_lock AS MATERIALIZED (
+          SELECT pg_advisory_xact_lock(hashtextextended(${bookingId}, 0))
+        )
+        SELECT 1::int AS locked FROM booking_lock
+      `;
+      const booking = await tx.booking.findUnique({
+        where: { id: bookingId },
+        select: {
+          id: true,
+          attendeeId: true,
+          bookingReference: true,
+          amountDueKes: true,
+          status: true,
+          expiresAt: true,
+        },
+      });
+      if (!booking) throw new NotFoundException('Booking not found.');
+      if (booking.attendeeId !== userId) {
+        throw new ForbiddenException('You do not have access to this booking.');
+      }
+      if (
+        (booking.status !== BookingStatus.PENDING &&
+          booking.status !== BookingStatus.PENDING_VERIFICATION) ||
+        booking.expiresAt <= now
+      ) {
+        throw new BadRequestException(
+          'This 5-minute booking reservation has expired or is no longer payable.',
+        );
+      }
+      if (booking.amountDueKes <= 0) {
+        throw new BadRequestException(
+          'This booking has no remaining payment due.',
+        );
+      }
 
-    const payment = await this.prisma.payment.create({
-      data: {
-        bookingId,
-        paymentType: PaymentType.TICKET_PAYMENT,
-        method: PaymentMethodApi.MPESA_STK,
-        amountKes: booking.amountDueKes,
-        mpesaPhone: formattedPhone,
-        billReference: booking.bookingReference,
-        checkoutRequestId: stkResponse.CheckoutRequestID,
-        merchantRequestId: stkResponse.MerchantRequestID,
-        status: PaymentStatus.PENDING,
-        rawCallbackPayload: {
-          initiation: {
-            bookingId,
-            attendeeId: userId,
-            initiatedAt: now.toISOString(),
-            promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
-            reservationExpiresAt: booking.expiresAt.toISOString(),
+      const unresolved = await tx.payment.findFirst({
+        where: {
+          bookingId,
+          paymentType: PaymentType.TICKET_PAYMENT,
+          method: PaymentMethodApi.MPESA_STK,
+          OR: [
+            {
+              status: {
+                in: [PaymentStatus.PENDING, PaymentStatus.PENDING_REVIEW],
+              },
+            },
+            {
+              status: PaymentStatus.FAILED,
+              failureReason: { startsWith: STK_TIMEOUT_REASON_PREFIX },
+            },
+          ],
+        },
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          bookingId: true,
+          status: true,
+          createdAt: true,
+          failureReason: true,
+          checkoutRequestId: true,
+          merchantRequestId: true,
+          amountKes: true,
+          mpesaPhone: true,
+        },
+      });
+      if (unresolved) {
+        const currentStatus = await this.expireStalePromptIfDue(
+          unresolved,
+          now,
+          tx,
+        );
+        if (
+          currentStatus === PaymentStatus.PENDING ||
+          currentStatus === PaymentStatus.PENDING_REVIEW
+        ) {
+          if (
+            currentStatus === PaymentStatus.PENDING &&
+            !unresolved.checkoutRequestId
+          ) {
+            throw new ConflictException(
+              'An M-Pesa prompt is being created. Wait for its status; do not request another prompt.',
+            );
+          }
+          return {
+            kind: 'existing' as const,
+            response: {
+              paymentId: unresolved.id,
+              checkoutRequestId: unresolved.checkoutRequestId,
+              merchantRequestId: unresolved.merchantRequestId,
+              amountKes: unresolved.amountKes,
+              customerMessage:
+                currentStatus === PaymentStatus.PENDING_REVIEW
+                  ? UNCONFIRMED_PROMPT_MESSAGE
+                  : 'A payment request is already in progress.',
+              phoneNumber: unresolved.mpesaPhone,
+              status: currentStatus,
+              promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
+              reservationExpiresAt: booking.expiresAt,
+            },
+          };
+        }
+      }
+
+      const settled = await tx.payment.findFirst({
+        where: {
+          bookingId,
+          paymentType: PaymentType.TICKET_PAYMENT,
+          method: PaymentMethodApi.MPESA_STK,
+          status: { in: [PaymentStatus.SUCCESS, PaymentStatus.MISMATCHED] },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { status: true },
+      });
+      if (settled?.status === PaymentStatus.MISMATCHED) {
+        throw new ConflictException(
+          'A previous M-Pesa payment needs manual verification. Do not pay again.',
+        );
+      }
+      if (settled?.status === PaymentStatus.SUCCESS) {
+        throw new ConflictException(
+          'A payment has already been recorded for this booking. Refresh its status before paying again.',
+        );
+      }
+
+      const payment = await tx.payment.create({
+        data: {
+          bookingId,
+          paymentType: PaymentType.TICKET_PAYMENT,
+          method: PaymentMethodApi.MPESA_STK,
+          amountKes: booking.amountDueKes,
+          mpesaPhone: formattedPhone,
+          billReference: booking.bookingReference,
+          status: PaymentStatus.PENDING,
+          rawCallbackPayload: {
+            initiation: {
+              bookingId,
+              attendeeId: userId,
+              initiatedAt: now.toISOString(),
+              promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
+              reservationExpiresAt: booking.expiresAt.toISOString(),
+            },
           },
         },
-      },
-      select: { id: true },
-    });
+        select: { id: true },
+      });
 
-    await this.prisma.paymentEvent.create({
-      data: {
-        bookingId,
-        paymentId: payment.id,
-        eventType: 'TICKET_STK_INITIATED',
-        source: 'STK_CALLBACK',
-        amountKes: booking.amountDueKes,
-        metadata: {
-          checkoutRequestId: stkResponse.CheckoutRequestID,
-          promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
+      await tx.paymentEvent.create({
+        data: {
+          bookingId,
+          paymentId: payment.id,
+          eventType: 'TICKET_STK_INITIATING',
+          source: 'STK_CALLBACK',
+          amountKes: booking.amountDueKes,
+          metadata: { promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS },
         },
-      },
+      });
+
+      return {
+        kind: 'reserved' as const,
+        paymentId: payment.id,
+        amountKes: booking.amountDueKes,
+        bookingReference: booking.bookingReference,
+        reservationExpiresAt: booking.expiresAt,
+      };
     });
 
+    if (reservation.kind === 'existing') return reservation.response;
+
+    let stkResponse: StkPushResponse;
+    try {
+      stkResponse = await this.daraja.initiateStkPush({
+        phoneNumber: formattedPhone,
+        amountKes: reservation.amountKes,
+        accountReference: reservation.bookingReference,
+        transactionDesc: `Tickets ${reservation.bookingReference}`.slice(
+          0,
+          100,
+        ),
+      });
+    } catch (error) {
+      if (error instanceof StkPushOutcomeUnknownError) {
+        this.logger.error(
+          `Could not confirm ticket STK initiation for booking ${bookingId}: ${String(error)}`,
+        );
+        await this.prisma.$transaction(async (tx) => {
+          const updated = await tx.payment.updateMany({
+            where: {
+              id: reservation.paymentId,
+              status: PaymentStatus.PENDING,
+              checkoutRequestId: null,
+            },
+            data: {
+              status: PaymentStatus.PENDING_REVIEW,
+              failureReason: UNCONFIRMED_PROMPT_MESSAGE,
+              processedAt: null,
+            },
+          });
+          if (updated.count) {
+            await tx.paymentEvent.create({
+              data: {
+                bookingId,
+                paymentId: reservation.paymentId,
+                eventType: 'TICKET_STK_INITIATION_UNCONFIRMED',
+                source: 'STK_CALLBACK',
+                amountKes: reservation.amountKes,
+                reason: UNCONFIRMED_PROMPT_MESSAGE,
+              },
+            });
+          }
+        });
+        return {
+          paymentId: reservation.paymentId,
+          checkoutRequestId: null,
+          merchantRequestId: null,
+          amountKes: reservation.amountKes,
+          customerMessage: UNCONFIRMED_PROMPT_MESSAGE,
+          phoneNumber: formattedPhone,
+          status: PaymentStatus.PENDING_REVIEW,
+          promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
+          reservationExpiresAt: reservation.reservationExpiresAt,
+        };
+      }
+
+      await this.prisma.$transaction(async (tx) => {
+        const rejected = await tx.payment.updateMany({
+          where: {
+            id: reservation.paymentId,
+            status: {
+              in: [PaymentStatus.PENDING, PaymentStatus.PENDING_REVIEW],
+            },
+            checkoutRequestId: null,
+          },
+          data: {
+            status: PaymentStatus.FAILED,
+            failureReason:
+              error instanceof Error ? error.message : String(error),
+            processedAt: new Date(),
+          },
+        });
+        if (rejected.count) {
+          await tx.paymentEvent.create({
+            data: {
+              bookingId,
+              paymentId: reservation.paymentId,
+              eventType: 'TICKET_STK_INITIATION_REJECTED',
+              source: 'STK_CALLBACK',
+              amountKes: reservation.amountKes,
+              reason: error instanceof Error ? error.message : String(error),
+            },
+          });
+        }
+      });
+      throw error;
+    }
+
+    const linkedPayment = await this.prisma.$transaction(async (tx) => {
+      const linked = await tx.payment.updateMany({
+        where: {
+          id: reservation.paymentId,
+          status: { in: [PaymentStatus.PENDING, PaymentStatus.PENDING_REVIEW] },
+          checkoutRequestId: null,
+        },
+        data: {
+          checkoutRequestId: stkResponse.CheckoutRequestID,
+          merchantRequestId: stkResponse.MerchantRequestID,
+        },
+      });
+      if (!linked.count) {
+        throw new ConflictException(
+          'The M-Pesa prompt could not be linked to its payment attempt. Contact support before paying again.',
+        );
+      }
+      await tx.paymentEvent.create({
+        data: {
+          bookingId,
+          paymentId: reservation.paymentId,
+          eventType: 'TICKET_STK_INITIATED',
+          source: 'STK_CALLBACK',
+          amountKes: reservation.amountKes,
+          metadata: {
+            checkoutRequestId: stkResponse.CheckoutRequestID,
+            promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
+          },
+        },
+      });
+      return tx.payment.findUnique({
+        where: { id: reservation.paymentId },
+        select: { status: true },
+      });
+    });
+
+    if (!linkedPayment) {
+      throw new NotFoundException(
+        'Payment attempt not found after initiation.',
+      );
+    }
     return {
-      paymentId: payment.id,
+      paymentId: reservation.paymentId,
       checkoutRequestId: stkResponse.CheckoutRequestID,
       merchantRequestId: stkResponse.MerchantRequestID,
-      amountKes: booking.amountDueKes,
-      customerMessage: stkResponse.CustomerMessage,
+      amountKes: reservation.amountKes,
+      customerMessage:
+        linkedPayment.status === PaymentStatus.PENDING_REVIEW
+          ? UNCONFIRMED_PROMPT_MESSAGE
+          : stkResponse.CustomerMessage,
       phoneNumber: formattedPhone,
+      status: linkedPayment.status,
       promptWindowSeconds: STK_PROMPT_WINDOW_SECONDS,
-      reservationExpiresAt: booking.expiresAt,
+      reservationExpiresAt: reservation.reservationExpiresAt,
     };
   }
 
@@ -254,16 +465,18 @@ export class TicketStkPaymentService {
     const now = new Date();
     const effectiveStatus = await this.expireStalePromptIfDue(payment, now);
     const failureReason =
-      effectiveStatus === PaymentStatus.FAILED && !payment.failureReason
-        ? `M-Pesa STK prompt window (${STK_PROMPT_WINDOW_SECONDS}s) expired`
-        : payment.failureReason;
+      effectiveStatus === PaymentStatus.PENDING_REVIEW
+        ? null
+        : effectiveStatus === PaymentStatus.FAILED && !payment.failureReason
+          ? `M-Pesa STK prompt failed`
+          : payment.failureReason;
 
     const canRetryPayment = Boolean(
       payment.booking &&
-        payment.booking.status === BookingStatus.PENDING &&
-        payment.booking.amountDueKes > 0 &&
-        payment.booking.expiresAt > now &&
-        effectiveStatus === PaymentStatus.FAILED,
+      payment.booking.status === BookingStatus.PENDING &&
+      payment.booking.amountDueKes > 0 &&
+      payment.booking.expiresAt > now &&
+      effectiveStatus === PaymentStatus.FAILED,
     );
 
     return {
@@ -286,6 +499,14 @@ export class TicketStkPaymentService {
     const envelope = isRecord(payload) ? payload : {};
     const body = isRecord(envelope.Body) ? envelope.Body : {};
     const callback = isRecord(body.stkCallback) ? body.stkCallback : {};
+    if (
+      typeof callback.CheckoutRequestID !== 'string' ||
+      callback.CheckoutRequestID !== checkoutRequestId
+    ) {
+      throw new BadRequestException(
+        'STK callback checkout request does not match the payment.',
+      );
+    }
     const resultCode = Number(callback.ResultCode);
     const resultDesc =
       typeof callback.ResultDesc === 'string'
@@ -306,15 +527,36 @@ export class TicketStkPaymentService {
         ResultDesc: 'Accepted (untracked ticket request)',
       };
     }
-    if (payment.status !== PaymentStatus.PENDING) {
+    const legacyTimedOutFailure =
+      payment.status === PaymentStatus.FAILED &&
+      payment.failureReason?.startsWith(STK_TIMEOUT_REASON_PREFIX);
+    if (
+      payment.status !== PaymentStatus.PENDING &&
+      payment.status !== PaymentStatus.PENDING_REVIEW &&
+      !legacyTimedOutFailure
+    ) {
       return { ResultCode: 0, ResultDesc: 'Already processed' };
     }
 
+    const callbackPaymentStatusWhere = {
+      id: payment.id,
+      OR: [
+        {
+          status: {
+            in: [PaymentStatus.PENDING, PaymentStatus.PENDING_REVIEW],
+          },
+        },
+        {
+          status: PaymentStatus.FAILED,
+          failureReason: { startsWith: STK_TIMEOUT_REASON_PREFIX },
+        },
+      ],
+    };
     const callbackJson = payload as Prisma.InputJsonValue;
     if (resultCode !== 0) {
       await this.prisma.$transaction(async (tx) => {
         const updated = await tx.payment.updateMany({
-          where: { id: payment.id, status: PaymentStatus.PENDING },
+          where: callbackPaymentStatusWhere,
           data: {
             status: PaymentStatus.FAILED,
             failureReason: resultDesc,
@@ -382,7 +624,7 @@ export class TicketStkPaymentService {
     if (receiptOwner) {
       await this.prisma.$transaction(async (tx) => {
         const updated = await tx.payment.updateMany({
-          where: { id: payment.id, status: PaymentStatus.PENDING },
+          where: callbackPaymentStatusWhere,
           data: {
             status: PaymentStatus.MISMATCHED,
             mpesaPhone: phone,
@@ -417,7 +659,7 @@ export class TicketStkPaymentService {
     if (Math.round(amountKes) !== payment.amountKes) {
       await this.prisma.$transaction(async (tx) => {
         const updated = await tx.payment.updateMany({
-          where: { id: payment.id, status: PaymentStatus.PENDING },
+          where: callbackPaymentStatusWhere,
           data: {
             status: PaymentStatus.MISMATCHED,
             mpesaReceipt: receipt,
@@ -460,7 +702,7 @@ export class TicketStkPaymentService {
           previousLedger.claimedBookingId !== payment.bookingId
         ) {
           await tx.payment.updateMany({
-            where: { id: payment.id, status: PaymentStatus.PENDING },
+            where: callbackPaymentStatusWhere,
             data: {
               status: PaymentStatus.MISMATCHED,
               mpesaReceipt: receipt,
@@ -490,7 +732,7 @@ export class TicketStkPaymentService {
         }
 
         const claimed = await tx.payment.updateMany({
-          where: { id: payment.id, status: PaymentStatus.PENDING },
+          where: callbackPaymentStatusWhere,
           data: {
             status: PaymentStatus.SUCCESS,
             mpesaReceipt: receipt,
@@ -553,19 +795,27 @@ export class TicketStkPaymentService {
         return lateChangePayment ? 'credited-late-transfer' : 'allocated';
       });
       if (allocationResult === 'credited-late-transfer') {
-        const booking = await this.prisma.booking.findUnique({
-          where: { id: payment.bookingId },
-          select: { attendeeId: true },
-        });
-        if (booking) {
-          await this.notifications.create({
-            userId: booking.attendeeId,
-            type: 'PAYMENT_CREDITED_TO_PROMO',
-            title: 'Payment credited to promo balance',
-            message: `Your event-change payment of KES ${Math.round(amountKes)} arrived after the hold expired and was added to your non-refundable promo balance.`,
-            metadata: { bookingId: payment.bookingId },
+        void this.prisma.booking
+          .findUnique({
+            where: { id: payment.bookingId },
+            select: { attendeeId: true },
+          })
+          .then((booking) =>
+            booking
+              ? this.notifications.create({
+                  userId: booking.attendeeId,
+                  type: 'PAYMENT_CREDITED_TO_PROMO',
+                  title: 'Payment credited to promo balance',
+                  message: `Your event-change payment of KES ${Math.round(amountKes)} arrived after the hold expired and was added to your non-refundable promo balance.`,
+                  metadata: { bookingId: payment.bookingId },
+                })
+              : undefined,
+          )
+          .catch((error: unknown) => {
+            this.logger.warn(
+              `Could not notify late ticket payment attendee: ${String(error)}`,
+            );
           });
-        }
         return {
           ResultCode: 0,
           ResultDesc: 'Late event-change payment credited to promo balance',
@@ -593,25 +843,25 @@ export class TicketStkPaymentService {
       throw error;
     }
 
-    const booking = await this.prisma.booking.findUnique({
-      where: { id: payment.bookingId },
-      select: { attendeeId: true },
-    });
-    if (booking) {
-      await this.notifications
-        .create({
-          userId: booking.attendeeId,
-          title: 'Payment confirmed',
-          message: `Your payment of KES ${Math.round(amountKes)} was confirmed. Your e-tickets are ready.`,
-          type: 'PAYMENT_CONFIRMED',
-          metadata: { bookingId: payment.bookingId, mpesaReceipt: receipt },
-        })
-        .catch((error: unknown) => {
-          this.logger.warn(
-            `Could not notify ticket attendee: ${String(error)}`,
-          );
-        });
-    }
+    void this.prisma.booking
+      .findUnique({
+        where: { id: payment.bookingId },
+        select: { attendeeId: true },
+      })
+      .then((booking) =>
+        booking
+          ? this.notifications.create({
+              userId: booking.attendeeId,
+              title: 'Payment confirmed',
+              message: `Your payment of KES ${Math.round(amountKes)} was confirmed. Your e-tickets are ready.`,
+              type: 'PAYMENT_CONFIRMED',
+              metadata: { bookingId: payment.bookingId, mpesaReceipt: receipt },
+            })
+          : undefined,
+      )
+      .catch((error: unknown) => {
+        this.logger.warn(`Could not notify ticket attendee: ${String(error)}`);
+      });
 
     return { ResultCode: 0, ResultDesc: 'Success' };
   }

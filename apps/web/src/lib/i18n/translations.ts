@@ -511,6 +511,13 @@ const en = {
   'bookingPay.pay.sending': 'Sending prompt...',
   'bookingPay.status.waiting': 'Enter your M-Pesa PIN on your phone',
   'bookingPay.status.waitingBody': "We'll confirm as soon as you enter your PIN.",
+  'bookingPay.status.review': 'Payment needs verification',
+  'bookingPay.status.reviewBody':
+    'M-Pesa has not confirmed this payment yet. Do not request another prompt or pay again while we verify it.',
+  'bookingPay.status.mismatchBody':
+    'This payment needs manual verification. Do not send another payment; contact support for help.',
+  'bookingPay.status.reviewExpired':
+    'The reservation hold expired before M-Pesa confirmed. Do not start or pay for another booking until support verifies whether the previous payment went through.',
   'bookingPay.status.verifying': 'Verifying your payment',
   'bookingPay.status.verifyingBody': 'Matching it to your booking now.',
   'bookingPay.status.confirmed': 'Payment confirmed',
@@ -1046,6 +1053,13 @@ const sw: Record<keyof typeof en, string> = {
   'bookingPay.pay.sending': 'Inatuma ombi...',
   'bookingPay.status.waiting': 'Weka PIN yako ya M-Pesa kwenye simu yako',
   'bookingPay.status.waitingBody': 'Tutathibitisha malipo mara tu utakapoweka PIN yako.',
+  'bookingPay.status.review': 'Malipo yanahitaji uthibitisho',
+  'bookingPay.status.reviewBody':
+    'M-Pesa bado haijathibitisha malipo haya. Usitume ombi jingine wala kulipa tena tunapoyakagua.',
+  'bookingPay.status.mismatchBody':
+    'Malipo haya yanahitaji ukaguzi wa mkono. Usilipe tena; wasiliana na usaidizi.',
+  'bookingPay.status.reviewExpired':
+    'Muda wa nafasi umeisha kabla M-Pesa haijathibitisha malipo. Usihifadhi wala kulipia tukio jingine hadi usaidizi uthibitishe hali ya malipo ya awali.',
   'bookingPay.status.verifying': 'Tunathibitisha malipo yako',
   'bookingPay.status.verifyingBody': 'Tunaunganisha malipo na nafasi yako sasa.',
   'bookingPay.status.confirmed': 'Malipo yamethibitishwa',

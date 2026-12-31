@@ -16,6 +16,7 @@ const STATUSES: Array<PayoutStatus | 'ALL'> = [
   'ALL',
   'PENDING',
   'PROCESSING',
+  'PENDING_REVIEW',
   'COMPLETED',
   'FAILED',
   'REVERSED',
@@ -35,6 +36,7 @@ export default function AdminPayoutsPage() {
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [manualId, setManualId] = useState<string | null>(null);
+  const [reconcilingId, setReconcilingId] = useState<string | null>(null);
   const [granting, setGranting] = useState(false);
   const [organizerUserId, setOrganizerUserId] = useState('');
   const [planCode, setPlanCode] = useState('PRO');
@@ -69,10 +71,19 @@ export default function AdminPayoutsPage() {
     setError(null);
     try {
       const result = await payoutsApi.runPayouts();
-      toast.success(
-        'Payout run finished',
-        `${result.processed} processing · ${result.skipped} skipped · ${result.failed} failed`,
-      );
+      if (result.disabled) {
+        toast.warning(
+          'Payouts are disabled',
+          'Enable payouts in platform settings before starting a run.',
+        );
+      } else if (result.locked) {
+        toast.info('Payout run already in progress', 'Wait for the current run to finish.');
+      } else {
+        toast.success(
+          'Payout run finished',
+          `${result.processed} processing · ${result.pendingReview ?? 0} under review · ${result.skipped} skipped · ${result.failed} failed`,
+        );
+      }
       await load();
     } catch (runError: unknown) {
       const message = errorMessage(runError);
@@ -138,6 +149,39 @@ export default function AdminPayoutsPage() {
       toast.error('Could not retry payout', message);
     } finally {
       setRetryingId(null);
+    }
+  };
+
+  const reconcile = async (payout: OrganizerPayout, outcome: 'paid' | 'not-paid') => {
+    const reference = window.prompt(
+      outcome === 'paid'
+        ? 'Enter the M-Pesa/bank receipt confirming this payout was paid:'
+        : 'Enter the statement/reference used to confirm no transfer was made:',
+    );
+    if (reference === null || !reference.trim()) return;
+    const confirmed = window.confirm(
+      outcome === 'paid'
+        ? 'Confirm that provider records show this payout was sent?'
+        : 'Confirm that provider records show this payout was NOT sent? A new payout may then be retried.',
+    );
+    if (!confirmed) return;
+
+    setReconcilingId(payout.id);
+    setError(null);
+    try {
+      if (outcome === 'paid') {
+        await payoutsApi.confirmPayoutPaid(payout.id, reference.trim());
+      } else {
+        await payoutsApi.confirmPayoutNotPaid(payout.id, reference.trim());
+      }
+      toast.success('Payout reconciliation recorded');
+      await load();
+    } catch (reconcileError: unknown) {
+      const message = errorMessage(reconcileError);
+      setError(message);
+      toast.error('Could not reconcile payout', message);
+    } finally {
+      setReconcilingId(null);
     }
   };
 
@@ -245,7 +289,9 @@ export default function AdminPayoutsPage() {
                       {new Date(payout.periodStart).toLocaleDateString()} –{' '}
                       {new Date(payout.periodEnd).toLocaleDateString()}
                     </td>
-                    <td className="p-3">{payout._count?.bookings ?? '—'}</td>
+                    <td className="p-3">
+                      {payout._count?.ledger ?? payout._count?.bookings ?? '—'}
+                    </td>
                     <td className="p-3">KES {payout.grossKes.toLocaleString()}</td>
                     <td className="p-3">KES {payout.feeKes.toLocaleString()}</td>
                     <td className="p-3 font-semibold">KES {payout.netKes.toLocaleString()}</td>
@@ -277,6 +323,28 @@ export default function AdminPayoutsPage() {
                         >
                           Mark paid
                         </Button>
+                      )}
+                      {payout.status === 'PENDING_REVIEW' && (
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            isLoading={reconcilingId === payout.id}
+                            onClick={() => void reconcile(payout, 'paid')}
+                          >
+                            Confirm paid
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            isLoading={reconcilingId === payout.id}
+                            onClick={() => void reconcile(payout, 'not-paid')}
+                          >
+                            Confirm not paid
+                          </Button>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -346,13 +414,25 @@ export default function AdminPayoutsPage() {
               >
                 {setting.key}
               </label>
-              <input
-                id={`setting-${setting.key}`}
-                name="value"
-                defaultValue={setting.value}
-                inputMode="numeric"
-                className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
-              />
+              {setting.key === 'payouts_enabled' ? (
+                <select
+                  id={`setting-${setting.key}`}
+                  name="value"
+                  defaultValue={setting.value}
+                  className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+                >
+                  <option value="true">Enabled</option>
+                  <option value="false">Disabled</option>
+                </select>
+              ) : (
+                <input
+                  id={`setting-${setting.key}`}
+                  name="value"
+                  defaultValue={setting.value}
+                  inputMode="numeric"
+                  className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
+                />
+              )}
               <Button
                 type="submit"
                 size="sm"

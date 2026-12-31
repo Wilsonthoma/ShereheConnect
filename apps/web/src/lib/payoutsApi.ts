@@ -2,7 +2,13 @@ import { api } from '@/lib/api';
 import { getToken } from '@/lib/auth';
 
 export type PayoutStatus =
-  'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'REVERSED' | 'MANUAL_REQUIRED';
+  | 'PENDING'
+  | 'PROCESSING'
+  | 'PENDING_REVIEW'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'REVERSED'
+  | 'MANUAL_REQUIRED';
 
 export interface OrganizerPayout {
   id: string;
@@ -19,7 +25,7 @@ export interface OrganizerPayout {
   failureReason: string | null;
   processedAt: string | null;
   createdAt: string;
-  _count?: { bookings: number; ledger: number };
+  _count?: { bookings?: number; ledger: number };
   organizer?: { id: string; businessName: string; payoutPhone: string | null };
 }
 
@@ -65,11 +71,14 @@ export const payoutsApi = {
     api.get<OrganizerPayout[]>(`/admin/payouts${statusQuery(filter?.status)}`, token()),
 
   runPayouts: () =>
-    api.post<{ processed: number; skipped: number; failed: number }>(
-      '/admin/payouts/run',
-      {},
-      token(),
-    ),
+    api.post<{
+      processed: number;
+      skipped: number;
+      failed: number;
+      pendingReview?: number;
+      disabled?: boolean;
+      locked?: boolean;
+    }>('/admin/payouts/run', {}, token()),
 
   retryPayout: (id: string) =>
     api.post<OrganizerPayout>(`/admin/payouts/${encodeURIComponent(id)}/retry`, {}, token()),
@@ -77,6 +86,20 @@ export const payoutsApi = {
   markManualPaid: (id: string, reference?: string) =>
     api.post<OrganizerPayout>(
       `/admin/payouts/${encodeURIComponent(id)}/mark-manual-paid`,
+      { reference },
+      token(),
+    ),
+
+  confirmPayoutPaid: (id: string, reference: string) =>
+    api.post<OrganizerPayout>(
+      `/admin/payouts/${encodeURIComponent(id)}/confirm-paid`,
+      { reference },
+      token(),
+    ),
+
+  confirmPayoutNotPaid: (id: string, reference: string) =>
+    api.post<OrganizerPayout>(
+      `/admin/payouts/${encodeURIComponent(id)}/confirm-not-paid`,
       { reference },
       token(),
     ),

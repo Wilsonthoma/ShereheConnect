@@ -207,7 +207,7 @@ export default function OrganizerPayoutsPage() {
                 {payouts.map((payout) => (
                   <tr key={payout.id} className="border-t border-slate-100 dark:border-slate-800">
                     <td className="p-3">{new Date(payout.createdAt).toLocaleDateString()}</td>
-                    <td className="p-3">{payout._count?.bookings ?? '—'}</td>
+                    <td className="p-3">{payout._count?.ledger ?? payout._count?.bookings ?? '—'}</td>
                     <td className="p-3">KES {payout.grossKes.toLocaleString()}</td>
                     <td className="p-3">KES {payout.feeKes.toLocaleString()}</td>
                     <td className="p-3 font-semibold">KES {payout.netKes.toLocaleString()}</td>
@@ -218,6 +218,11 @@ export default function OrganizerPayoutsPage() {
                         )}
                         {payout.status}
                       </span>
+                      {payout.status === 'PENDING_REVIEW' && payout.failureReason && (
+                        <p className="mt-1 max-w-48 text-xs text-amber-700 dark:text-amber-300">
+                          {payout.failureReason}
+                        </p>
+                      )}
                     </td>
                     <td className="p-3">{payout.b2cReceipt || '—'}</td>
                   </tr>

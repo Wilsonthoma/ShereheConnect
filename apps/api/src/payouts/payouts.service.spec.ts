@@ -10,7 +10,7 @@ import { PayoutService } from './payouts.service';
 
 describe('PayoutService monthly commission', () => {
   const txMock = {
-    organizerPayout: { create: jest.fn() },
+    organizerPayout: { create: jest.fn(), updateMany: jest.fn() },
     payoutLedgerEntry: { createMany: jest.fn() },
     booking: { updateMany: jest.fn() },
     paymentEvent: { create: jest.fn() },
@@ -18,6 +18,7 @@ describe('PayoutService monthly commission', () => {
   const prismaMock = {
     platformSetting: {
       findUnique: jest.fn(),
+      findMany: jest.fn(),
       create: jest.fn(),
       updateMany: jest.fn(),
       deleteMany: jest.fn(),
@@ -88,12 +89,15 @@ describe('PayoutService monthly commission', () => {
     txMock.booking.updateMany.mockResolvedValue({ count: 1 });
     txMock.paymentEvent.create.mockResolvedValue({});
     prismaMock.organizerPayout.updateMany.mockResolvedValue({ count: 1 });
-    darajaMock.initiateB2C.mockResolvedValue({
-      ConversationID: 'conversation-1',
-      OriginatorConversationID: 'originator-1',
-      ResponseCode: '0',
-      ResponseDescription: 'Accepted',
-    });
+    darajaMock.initiateB2C.mockImplementation(
+      ({ originatorConversationId }: { originatorConversationId: string }) =>
+        Promise.resolve({
+          ConversationID: 'conversation-1',
+          OriginatorConversationID: originatorConversationId,
+          ResponseCode: '0',
+          ResponseDescription: 'Accepted',
+        }),
+    );
     service = new PayoutService(
       prismaMock as unknown as PrismaService,
       notificationsMock as unknown as NotificationsService,
@@ -153,10 +157,29 @@ describe('PayoutService monthly commission', () => {
         expect.objectContaining({
           where: expect.objectContaining({
             confirmedAt: { lt: expect.any(Date) },
-            event: { endsAt: { lt: expect.any(Date) } },
+            event: {
+              endsAt: { lt: expect.any(Date) },
+              paymentMode: 'CENTRAL',
+            },
           }),
         }),
       );
     },
   );
+
+  it('includes payout enablement in admin settings', async () => {
+    const settings = [{ key: 'payouts_enabled', value: 'true' }];
+    prismaMock.platformSetting.findMany.mockResolvedValue(settings);
+
+    await expect(service.listSettings()).resolves.toEqual(settings);
+    expect(prismaMock.platformSetting.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          key: {
+            in: expect.arrayContaining(['payouts_enabled']),
+          },
+        },
+      }),
+    );
+  });
 });

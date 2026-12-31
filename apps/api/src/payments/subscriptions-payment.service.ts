@@ -197,9 +197,15 @@ export class SubscriptionsPaymentService {
     const resultDesc: string = stkCallback.ResultDesc || 'Unknown result';
     const now = new Date();
 
-    const payment = await this.prisma.payment.findFirst({
+    let payment = await this.prisma.payment.findFirst({
       where: { checkoutRequestId },
     });
+    for (let attempt = 0; !payment && attempt < 4; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+      payment = await this.prisma.payment.findFirst({
+        where: { checkoutRequestId },
+      });
+    }
     if (!payment) {
       return { ResultCode: 0, ResultDesc: 'Accepted (untracked request)' };
     }

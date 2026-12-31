@@ -141,6 +141,7 @@ enum SettlementStatus {
 enum PayoutStatus {
   PENDING
   PROCESSING
+  PENDING_REVIEW
   COMPLETED
   FAILED
   REVERSED
