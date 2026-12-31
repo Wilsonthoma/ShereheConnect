@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   InternalServerErrorException,
   Logger,
@@ -40,6 +41,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const KENYAN_MSISDN_REGEX = /^254[17]\d{8}$/;
+
 @Injectable()
 export class DarajaService {
   private readonly logger = new Logger(DarajaService.name);
@@ -55,11 +58,31 @@ export class DarajaService {
       : 'https://sandbox.safaricom.co.ke';
   }
 
+  /**
+   * Normalize a Kenyan phone number to 2547XXXXXXXX or 2541XXXXXXXX.
+   * Accepts: 07..., 01..., 7..., 1..., +2547..., 2547...
+   * Throws BadRequestException for anything else.
+   */
   formatMsisdn(phone: string): string {
-    const cleaned = phone.replace(/[\s+-]/g, '');
-    if (cleaned.startsWith('0')) return `254${cleaned.slice(1)}`;
-    if (cleaned.startsWith('254')) return cleaned;
-    return `254${cleaned}`;
+    const digits = phone.replace(/\D/g, '');
+    let normalized: string;
+    if (digits.startsWith('254') && digits.length === 12) {
+      normalized = digits;
+    } else if (digits.startsWith('0') && digits.length === 10) {
+      normalized = `254${digits.slice(1)}`;
+    } else if (digits.length === 9 && /^[17]/.test(digits)) {
+      normalized = `254${digits}`;
+    } else {
+      throw new BadRequestException(
+        'Provide a valid Kenyan M-Pesa phone number.',
+      );
+    }
+    if (!KENYAN_MSISDN_REGEX.test(normalized)) {
+      throw new BadRequestException(
+        'Provide a valid Kenyan M-Pesa phone number.',
+      );
+    }
+    return normalized;
   }
 
   private getTimestamp(): string {
@@ -75,6 +98,11 @@ export class DarajaService {
     );
   }
 
+  /**
+   * Builds the STK CallbackURL with the callback secret attached as `?token=`.
+   * Accepts MPESA_CALLBACK_URL with or without an existing token query —
+   * replaces any existing token with MPESA_CALLBACK_SECRET.
+   */
   private getStkCallbackUrl(): string {
     let callbackUrl: URL;
     try {
@@ -94,19 +122,17 @@ export class DarajaService {
       );
     }
 
-    const callbackPath = '/payments/mpesa/callback';
-    const path = callbackUrl.pathname.replace(/\/+$/, '');
-    const secretSegment = encodeURIComponent(callbackSecret);
-    if (path.endsWith(`${callbackPath}/${secretSegment}`)) {
-      callbackUrl.pathname = path;
-    } else if (path.endsWith(callbackPath)) {
-      callbackUrl.pathname = `${path}/${secretSegment}`;
-    } else {
+    // Normalize the path — strip any legacy `/mpesa/callback/<secret>` suffix.
+    const expectedPath = '/payments/mpesa/callback';
+    if (!callbackUrl.pathname.endsWith(expectedPath)) {
       throw new InternalServerErrorException(
-        'MPESA_CALLBACK_URL must point to the M-Pesa callback route.',
+        `MPESA_CALLBACK_URL must end with ${expectedPath}.`,
       );
     }
+    callbackUrl.pathname = expectedPath;
+
     callbackUrl.search = '';
+    callbackUrl.searchParams.set('token', callbackSecret);
     callbackUrl.hash = '';
     return callbackUrl.toString();
   }

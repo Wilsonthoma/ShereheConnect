@@ -1,4 +1,4 @@
-import { IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 
 export class CheckInTicketDto {
   @IsOptional()
@@ -12,6 +12,6 @@ export class CheckInTicketDto {
   qrToken?: string;
 
   @IsOptional()
-  @IsString()
+  @IsUUID()
   eventId?: string;
 }

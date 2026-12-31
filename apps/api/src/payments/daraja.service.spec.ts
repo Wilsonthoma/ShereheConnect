@@ -24,10 +24,7 @@ describe('DarajaService', () => {
           ResultParameter: [
             { Key: 'TransactionReceipt', Value: 'ABC123XYZ9' },
             { Key: 'TransactionAmount', Value: 940 },
-            {
-              Key: 'TransactionCompletedDateTime',
-              Value: '20261230121500',
-            },
+            { Key: 'TransactionCompletedDateTime', Value: '20261230121500' },
             { Key: 'ReceiverPartyPublicName', Value: 'Jane Doe' },
           ],
         },
@@ -102,7 +99,7 @@ describe('DarajaService', () => {
     }
   });
 
-  it('sends the STK callback to the authenticated path even when config has a query token', async () => {
+  it('sends the STK callback as a query token URL', async () => {
     config.get.mockImplementation((key: string) =>
       key === 'MPESA_ENVIRONMENT' ? 'sandbox' : undefined,
     );
@@ -150,10 +147,30 @@ describe('DarajaService', () => {
 
       const requestBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
       expect(requestBody.CallBackURL).toBe(
-        'https://example.ngrok-free.dev/payments/mpesa/callback/test-callback-secret',
+        'https://example.ngrok-free.dev/payments/mpesa/callback?token=test-callback-secret',
       );
     } finally {
       fetchMock.mockRestore();
     }
+  });
+
+  it('rejects an invalid phone number format', () => {
+    const service = new DarajaService(config);
+    expect(() => service.formatMsisdn('12345')).toThrow(
+      'Provide a valid Kenyan M-Pesa phone number.',
+    );
+    expect(() => service.formatMsisdn('254712')).toThrow(
+      'Provide a valid Kenyan M-Pesa phone number.',
+    );
+  });
+
+  it('normalizes valid Kenyan phone formats to 254XXXXXXXXX', () => {
+    const service = new DarajaService(config);
+    expect(service.formatMsisdn('0712345678')).toBe('254712345678');
+    expect(service.formatMsisdn('254712345678')).toBe('254712345678');
+    expect(service.formatMsisdn('+254712345678')).toBe('254712345678');
+    expect(service.formatMsisdn('712345678')).toBe('254712345678');
+    expect(service.formatMsisdn('0112345678')).toBe('254112345678');
+    expect(service.formatMsisdn('254112345678')).toBe('254112345678');
   });
 });

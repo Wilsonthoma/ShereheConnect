@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   Body,
   Controller,
   Get,
@@ -15,7 +14,6 @@ import { BookingFilterDto } from './dto/booking-filter.dto';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
 import { CheckInTicketDto } from './dto/check-in-ticket.dto';
 import { ChangeBookingEventDto } from './dto/change-booking-event.dto';
-import { VerifyMpesaDto } from './dto/verify-mpesa.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -69,39 +67,6 @@ export class BookingsController {
     return this.bookingsService.checkInTicket(user.id, user.role, dto);
   }
 
-  /**
-   * Poll endpoint for the 60-second bounded verification window.
-   * MUST be declared before `@Get(':id')` — otherwise `:id/verify-payment/:attemptId`
-   * would be captured by `:id`.
-   */
-  @Get(':id/verify-payment/:attemptId')
-  getVerificationAttempt(
-    @CurrentUser() user: any,
-    @Param('id') id: string,
-    @Param('attemptId') attemptId: string,
-  ) {
-    return this.bookingsService.getVerificationAttempt(id, attemptId, user.id);
-  }
-
-  /**
-   * Start a verification attempt. Instant validation errors (bad SMS,
-   * wrong destination, short amount, receipt claimed elsewhere) throw
-   * 400/409 synchronously. If the ledger row exists → returns CONFIRMED
-   * and the booking is already ticket-issued. Otherwise returns PENDING
-   * with a 60s window and a pollUrl.
-   */
-  @Post(':id/verify-sms')
-  verifyPaymentBySms(
-    @CurrentUser() user: any,
-    @Param('id') id: string,
-    @Body() dto: VerifyMpesaDto,
-  ) {
-    return this.bookingsService.verifyPaymentBySms(id, user.id, dto.smsText);
-  }
-
-  /**
-   * Chronological payment event log. MUST be before `@Get(':id')`.
-   */
   @Get(':id/events')
   getBookingPaymentEvents(@CurrentUser() user: any, @Param('id') id: string) {
     return this.bookingsService.getBookingPaymentEvents(id, user.id, user.role);
@@ -145,9 +110,6 @@ export class BookingsController {
     @Param('id') id: string,
     @Query('checkoutRequestId') checkoutRequestId: string,
   ) {
-    if (!checkoutRequestId?.trim()) {
-      throw new BadRequestException('checkoutRequestId is required.');
-    }
     return this.ticketStkPayments.getStatus(user.id, id, checkoutRequestId);
   }
 

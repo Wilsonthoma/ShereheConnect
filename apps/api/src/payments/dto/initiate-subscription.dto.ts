@@ -1,16 +1,12 @@
-import { IsNotEmpty, IsString, Matches, IsIn } from 'class-validator';
+import { IsString, Matches, IsNotEmpty } from 'class-validator';
 
 export class InitiateSubscriptionDto {
   @IsString()
   @IsNotEmpty()
-  @IsIn(['PRO', 'BUSINESS'], {
-    message: 'Plan code must be PRO or BUSINESS for paid upgrades.',
-  })
   planCode: string;
 
   @IsString()
-  @IsNotEmpty()
-  @Matches(/^(?:\+?254|0)(7|1)\d{8}$/, {
+  @Matches(/^(?:\+?254|0)(?:7|1)\d{8}$/, {
     message:
       'Provide a valid Kenyan M-Pesa phone number (e.g., 0712345678 or 254712345678).',
   })
