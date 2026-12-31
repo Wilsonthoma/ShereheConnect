@@ -8,6 +8,7 @@ export interface AuthUser {
   role: 'ATTENDEE' | 'ORGANIZER' | 'ADMIN';
   status: 'ACTIVE' | 'SUSPENDED' | 'DELETED';
   emailVerified?: boolean;
+  promoBalanceKes?: number;
   suspensionReason?: string | null;
 }
 
@@ -16,6 +17,7 @@ const REFRESH_KEY = 'attendee_refresh_token';
 const USER_KEY = 'attendee_user';
 
 let refreshInFlight: Promise<string | null> | null = null;
+let userSyncInFlight: Promise<AuthUser | null> | null = null;
 
 function decodeJwtPayload(token: string): { exp?: number } | null {
   try {
@@ -29,6 +31,29 @@ function decodeJwtPayload(token: string): { exp?: number } | null {
   }
 }
 
+function normalizePromoBalance(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value ?? 0);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+function normalizeUser(raw: unknown): AuthUser | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const nested =
+    obj.user && typeof obj.user === 'object'
+      ? (obj.user as Record<string, unknown>)
+      : obj;
+
+  if (!nested.id || !nested.email) return null;
+
+  return {
+    ...(nested as unknown as AuthUser),
+    promoBalanceKes: normalizePromoBalance(
+      nested.promoBalanceKes ?? obj.promoBalanceKes ?? 0,
+    ),
+  };
+}
+
 export function getApiBaseUrl(): string {
   const raw = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
   return raw.replace(/\/$/, '');
@@ -40,13 +65,17 @@ export function setAuth(
   user: AuthUser,
 ) {
   if (typeof window === 'undefined') return;
+  const normalizedUser: AuthUser = {
+    ...user,
+    promoBalanceKes: normalizePromoBalance(user.promoBalanceKes),
+  };
   localStorage.setItem(TOKEN_KEY, token);
   if (refreshToken) {
     localStorage.setItem(REFRESH_KEY, refreshToken);
   } else {
     localStorage.removeItem(REFRESH_KEY);
   }
-  localStorage.setItem(USER_KEY, JSON.stringify(user));
+  localStorage.setItem(USER_KEY, JSON.stringify(normalizedUser));
   window.dispatchEvent(new Event('sherehe:auth-changed'));
 }
 
@@ -65,7 +94,11 @@ export function getUser(): AuthUser | null {
   const raw = localStorage.getItem(USER_KEY);
   if (!raw) return null;
   try {
-    return JSON.parse(raw) as AuthUser;
+    const parsed = JSON.parse(raw) as AuthUser;
+    return {
+      ...parsed,
+      promoBalanceKes: normalizePromoBalance(parsed.promoBalanceKes),
+    };
   } catch {
     return null;
   }
@@ -132,6 +165,56 @@ export async function refreshAccessToken(): Promise<string | null> {
   })();
 
   return refreshInFlight;
+}
+
+export async function refreshCurrentUser(): Promise<AuthUser | null> {
+  if (typeof window === 'undefined') return null;
+  if (userSyncInFlight) {
+    return userSyncInFlight;
+  }
+
+  userSyncInFlight = (async () => {
+    try {
+      let token = getToken();
+      if (!token) return null;
+
+      if (isTokenExpired(token)) {
+        token = await refreshAccessToken();
+        if (!token) return null;
+      }
+
+      const res = await fetch(`${getApiBaseUrl()}/auth/me`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        credentials: 'include',
+      });
+
+      if (!res.ok) {
+        return getUser();
+      }
+
+      const data = await res.json();
+      const nextUser = normalizeUser(data);
+      const existing = getUser();
+      if (!nextUser) return existing;
+
+      const merged: AuthUser = {
+        ...(existing ?? ({} as AuthUser)),
+        ...nextUser,
+        promoBalanceKes: normalizePromoBalance(nextUser.promoBalanceKes),
+      };
+      localStorage.setItem(USER_KEY, JSON.stringify(merged));
+      window.dispatchEvent(new Event('sherehe:auth-changed'));
+      return merged;
+    } catch {
+      return getUser();
+    } finally {
+      userSyncInFlight = null;
+    }
+  })();
+
+  return userSyncInFlight;
 }
 
 export function getInitials(name: string): string {
