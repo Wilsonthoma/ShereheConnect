@@ -2,7 +2,7 @@ import { api } from './api';
 import { getToken } from './auth';
 
 // --- Types ---
-export type SubscriptionPlanCode = 'STARTER' | 'PRO' | 'BUSINESS' | (string & {});
+export type SubscriptionPlanCode = 'PRO' | 'BUSINESS' | (string & {});
 
 export interface InitiateSubscriptionStkPush {
   planCode: SubscriptionPlanCode;

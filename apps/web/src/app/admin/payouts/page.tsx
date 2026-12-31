@@ -310,7 +310,6 @@ export default function AdminPayoutsPage() {
             onChange={(event) => setPlanCode(event.target.value)}
             className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800"
           >
-            <option value="STARTER">Starter</option>
             <option value="PRO">Pro</option>
             <option value="BUSINESS">Business</option>
           </select>

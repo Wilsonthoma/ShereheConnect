@@ -75,6 +75,42 @@ export class DarajaService {
     );
   }
 
+  private getStkCallbackUrl(): string {
+    let callbackUrl: URL;
+    try {
+      callbackUrl = new URL(this.config.getOrThrow<string>('MPESA_CALLBACK_URL'));
+    } catch {
+      throw new InternalServerErrorException(
+        'MPESA_CALLBACK_URL must be a valid callback URL.',
+      );
+    }
+
+    const callbackSecret = this.config
+      .getOrThrow<string>('MPESA_CALLBACK_SECRET')
+      .trim();
+    if (!callbackSecret) {
+      throw new InternalServerErrorException(
+        'MPESA_CALLBACK_SECRET is required for STK callbacks.',
+      );
+    }
+
+    const callbackPath = '/payments/mpesa/callback';
+    const path = callbackUrl.pathname.replace(/\/+$/, '');
+    const secretSegment = encodeURIComponent(callbackSecret);
+    if (path.endsWith(`${callbackPath}/${secretSegment}`)) {
+      callbackUrl.pathname = path;
+    } else if (path.endsWith(callbackPath)) {
+      callbackUrl.pathname = `${path}/${secretSegment}`;
+    } else {
+      throw new InternalServerErrorException(
+        'MPESA_CALLBACK_URL must point to the M-Pesa callback route.',
+      );
+    }
+    callbackUrl.search = '';
+    callbackUrl.hash = '';
+    return callbackUrl.toString();
+  }
+
   private async fetchAccessToken(): Promise<string> {
     const consumerKey = this.config.getOrThrow<string>('MPESA_CONSUMER_KEY');
     const consumerSecret = this.config.getOrThrow<string>(
@@ -136,7 +172,7 @@ export class DarajaService {
     const token = await this.getAccessToken();
     const shortCode = this.config.getOrThrow<string>('MPESA_SHORTCODE');
     const passkey = this.config.getOrThrow<string>('MPESA_PASSKEY');
-    const callbackUrl = this.config.getOrThrow<string>('MPESA_CALLBACK_URL');
+    const callbackUrl = this.getStkCallbackUrl();
 
     const timestamp = this.getTimestamp();
     const password = Buffer.from(`${shortCode}${passkey}${timestamp}`).toString(

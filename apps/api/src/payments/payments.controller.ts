@@ -3,13 +3,14 @@ import {
   Controller,
   Param,
   Post,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
-import type { C2bCallbackPayload } from './c2b-ticket-payment.service';
+import type { C2bCallbackPayload } from './c2b-inbound.service';
 import { SubscriptionsPaymentService } from './subscriptions-payment.service';
 import { InitiateSubscriptionDto } from './dto/initiate-subscription.dto';
 import { C2bInboundService } from './c2b-inbound.service';
@@ -68,6 +69,14 @@ export class PaymentsController {
   async mpesaCallback(
     @Body() payload: unknown,
     @Param('callbackSecret') callbackSecret: string,
+  ) {
+    return this.subscriptionsPayment.handleStkCallback(payload, callbackSecret);
+  }
+
+  @Post('mpesa/callback')
+  async mpesaCallbackWithQueryToken(
+    @Body() payload: unknown,
+    @Query('token') callbackSecret: string,
   ) {
     return this.subscriptionsPayment.handleStkCallback(payload, callbackSecret);
   }

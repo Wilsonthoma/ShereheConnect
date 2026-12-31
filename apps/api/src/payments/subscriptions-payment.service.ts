@@ -513,7 +513,9 @@ export class SubscriptionsPaymentService {
     const plan = await this.prisma.subscriptionPlan.findUnique({
       where: { code: planCode },
     });
-    if (!plan) throw new NotFoundException('Subscription plan not found.');
+    if (!plan || !plan.isActive) {
+      throw new NotFoundException('Subscription plan not found.');
+    }
 
     const now = new Date();
     const periodEnd = new Date(now);

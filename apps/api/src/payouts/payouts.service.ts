@@ -242,7 +242,7 @@ export class PayoutService {
         where: {
           status: 'CONFIRMED',
           settlementStatus: 'UNSETTLED',
-          confirmedAt: { gte: period.start, lt: period.end },
+          confirmedAt: { lt: period.end },
           event: { endsAt: { lt: period.end } },
         },
         include: {
@@ -706,7 +706,7 @@ export class PayoutService {
           where: {
             settlementStatus: 'UNSETTLED',
             status: 'CONFIRMED',
-            event: { organizerId },
+            event: { organizerId, endsAt: { lt: new Date() } },
           },
           select: { totalAmountKes: true },
         }),

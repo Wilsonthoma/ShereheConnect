@@ -214,8 +214,9 @@ export default function SubscriptionPage() {
                 No active subscription yet
               </p>
               <p className="text-xs text-amber-800/80 dark:text-amber-300/80">
-                Choose a plan below (starting at KES 50) and complete the
-                M-Pesa STK Push prompt to activate your subscription.
+                You can host events without subscribing. Choose an optional
+                plan to get plan benefits and reduce ticket commission from 6%
+                to 3%.
               </p>
             </div>
           </div>
@@ -229,8 +230,9 @@ export default function SubscriptionPage() {
       />
 
       <p className="border-l-2 border-emerald-600 pl-4 text-sm text-slate-600 dark:text-slate-300">
-        Select a plan to receive an M-Pesa STK Push prompt. Your subscription
-        activates only after Daraja confirms payment.
+        Subscriptions are optional. Select a plan to receive an M-Pesa STK Push
+        prompt; plan benefits and the reduced commission apply after Daraja
+        confirms payment.
       </p>
 
       {selectedPlan && (

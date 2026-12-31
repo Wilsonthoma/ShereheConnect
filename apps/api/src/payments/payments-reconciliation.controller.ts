@@ -117,6 +117,7 @@ export class PaymentsReconciliationController {
             bookingReference: true,
             status: true,
             totalAmountKes: true,
+            amountDueKes: true,
             event: { select: { id: true, title: true } },
           },
         },
@@ -171,6 +172,7 @@ export class PaymentsReconciliationController {
             bookingReference: true,
             status: true,
             totalAmountKes: true,
+            amountDueKes: true,
             claimedReceiptCode: true,
           },
         },
@@ -239,6 +241,7 @@ export class PaymentsReconciliationController {
           bookingReference: true,
           attendeeId: true,
           totalAmountKes: true,
+          amountDueKes: true,
           status: true,
           event: { select: { id: true, title: true } },
         },
@@ -258,7 +261,7 @@ export class PaymentsReconciliationController {
       }
 
       const amountKes =
-        ledgerTx.amountKes > 0 ? ledgerTx.amountKes : booking.totalAmountKes;
+        ledgerTx.amountKes > 0 ? ledgerTx.amountKes : booking.amountDueKes;
       const now = new Date();
 
       await tx.mpesaLedgerTransaction.update({

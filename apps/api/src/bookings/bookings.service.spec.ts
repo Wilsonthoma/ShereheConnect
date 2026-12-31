@@ -90,6 +90,20 @@ describe('BookingsService', () => {
     expect(service).toBeDefined();
   });
 
+  it('returns central prompt payment info for legacy-mode events too', async () => {
+    prismaMock.booking.findUnique.mockResolvedValueOnce({
+      id: 'b-1',
+      attendeeId: 'u-1',
+      bookingReference: 'SHC-1234',
+      event: { paymentMode: 'LEGACY_ORGANIZER_TILL', organizer: null },
+    });
+
+    await expect(service.getBookingPaymentInfo('b-1', 'u-1')).resolves.toEqual({
+      paymentMode: 'CENTRAL',
+      phonePromptRequired: true,
+    });
+  });
+
   it('rejects wrong Paybill/Till destination and records a REJECTED PaymentClaim', async () => {
     prismaMock.booking.findUnique.mockResolvedValueOnce({
       id: 'b-1',

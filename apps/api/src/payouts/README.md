@@ -1,14 +1,15 @@
 # Organizer Payouts
 
-Confirmed ticket revenue is settled after the configured delay and only after the event ends. Gross revenue is the confirmed booking total. Fee is `floor(gross * commissionBps / 10000)` and net is `gross - fee`.
+Attendee ticket payments are collected into the platform's central M-Pesa account using STK Push. Organizers do not need a subscription to create and host events. Confirmed ticket revenue is settled monthly after events end to each organizer's configured payout phone. Gross revenue is the confirmed booking total. Fee is `floor(gross * commissionBps / 10000)` and net is `gross - fee`.
 
-- Commission: change `ticket_commission_bps` in platform settings or set `TICKET_COMMISSION_BPS`.
-- Settlement delay: change `payout_settlement_delay_days` or `PAYOUT_SETTLEMENT_DELAY_DAYS`.
+- Commission defaults: 600 basis points (6%) for organizers without an active subscription and 300 basis points (3%) while an organizer subscription is active. Subscriptions are optional and also grant their listed plan benefits. Admins can update `ticket_commission_bps_standard` and `ticket_commission_bps_subscribed` in platform settings.
+- Payout limits: defaults are KES 10 minimum and KES 250,000 maximum for automated payouts. Admins can update `payout_minimum_kes` and `payout_maximum_kes`.
+- Payout schedule: monthly at 02:00 in `Africa/Nairobi` for confirmed, unsettled bookings for events that ended before the previous month's end. Older unsettled event revenue remains eligible for a later run.
 - Manual all-organizer run: `POST /admin/payouts/run`.
 - Retry one failed payout: `POST /admin/payouts/:id/retry`.
 - Safaricom B2C callbacks update the payout to `COMPLETED` or `FAILED`. Inspect status from `/admin/payouts`, `/payouts/me`, or `OrganizerPayout.status`.
 
-Set a high-entropy, URL-safe `MPESA_CALLBACK_SECRET` in production. M-Pesa callback URLs must be public HTTPS endpoints with that value as the final path segment; query-string credentials are not accepted:
+Set a high-entropy, URL-safe `MPESA_CALLBACK_SECRET` in production. New M-Pesa callback URLs must be public HTTPS endpoints with that value as the final path segment. STK callbacks temporarily accept the existing `?token=` form for already-issued prompts:
 
 - STK result: `MPESA_CALLBACK_URL=https://api.example.com/payments/mpesa/callback/<secret>`
 - B2C result: `MPESA_B2C_RESULT_URL=https://api.example.com/payments/b2c/callback/<secret>`

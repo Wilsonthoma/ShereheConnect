@@ -48,7 +48,7 @@ export class TicketStkPaymentService {
         id: true,
         attendeeId: true,
         bookingReference: true,
-        totalAmountKes: true,
+        amountDueKes: true,
         status: true,
         expiresAt: true,
         event: { select: { title: true } },
@@ -59,11 +59,17 @@ export class TicketStkPaymentService {
       throw new ForbiddenException('You do not have access to this booking.');
     }
     if (
-      booking.status !== BookingStatus.PENDING ||
+      (booking.status !== BookingStatus.PENDING &&
+        booking.status !== BookingStatus.PENDING_VERIFICATION) ||
       booking.expiresAt <= new Date()
     ) {
       throw new BadRequestException(
         'This booking hold has expired or is no longer payable.',
+      );
+    }
+    if (booking.amountDueKes <= 0) {
+      throw new BadRequestException(
+        'This booking has no remaining payment due.',
       );
     }
 
@@ -98,7 +104,7 @@ export class TicketStkPaymentService {
     const formattedPhone = this.daraja.formatMsisdn(phoneNumber);
     const stkResponse = await this.daraja.initiateStkPush({
       phoneNumber: formattedPhone,
-      amountKes: booking.totalAmountKes,
+      amountKes: booking.amountDueKes,
       accountReference: booking.bookingReference,
       transactionDesc: `Tickets ${booking.bookingReference}`.slice(0, 100),
     });
@@ -108,7 +114,7 @@ export class TicketStkPaymentService {
         bookingId,
         paymentType: PaymentType.TICKET_PAYMENT,
         method: PaymentMethodApi.MPESA_STK,
-        amountKes: booking.totalAmountKes,
+        amountKes: booking.amountDueKes,
         mpesaPhone: formattedPhone,
         billReference: booking.bookingReference,
         checkoutRequestId: stkResponse.CheckoutRequestID,
@@ -131,7 +137,7 @@ export class TicketStkPaymentService {
         paymentId: payment.id,
         eventType: 'TICKET_STK_INITIATED',
         source: 'STK_CALLBACK',
-        amountKes: booking.totalAmountKes,
+        amountKes: booking.amountDueKes,
         metadata: { checkoutRequestId: stkResponse.CheckoutRequestID },
       },
     });
@@ -140,7 +146,7 @@ export class TicketStkPaymentService {
       paymentId: payment.id,
       checkoutRequestId: stkResponse.CheckoutRequestID,
       merchantRequestId: stkResponse.MerchantRequestID,
-      amountKes: booking.totalAmountKes,
+      amountKes: booking.amountDueKes,
       customerMessage: stkResponse.CustomerMessage,
       phoneNumber: formattedPhone,
     };
@@ -157,7 +163,7 @@ export class TicketStkPaymentService {
         checkoutRequestId,
         paymentType: PaymentType.TICKET_PAYMENT,
       },
-      include: { booking: { select: { attendeeId: true } } },
+      include: { booking: { select: { attendeeId: true, status: true } } },
     });
     if (!payment) throw new NotFoundException('Payment request not found.');
     if (payment.booking?.attendeeId !== userId) {
@@ -170,6 +176,7 @@ export class TicketStkPaymentService {
       amountKes: payment.amountKes,
       mpesaReceipt: payment.mpesaReceipt,
       failureReason: payment.failureReason,
+      bookingStatus: payment.booking?.status ?? null,
       processedAt: payment.processedAt,
       updatedAt: payment.updatedAt,
     };
@@ -190,11 +197,15 @@ export class TicketStkPaymentService {
         paymentType: PaymentType.TICKET_PAYMENT,
       },
     });
-    if (!payment)
+    if (!payment) {
+      this.logger.warn(
+        `Received an STK callback without a matching payment for checkout request ${checkoutRequestId}.`,
+      );
       return {
         ResultCode: 0,
         ResultDesc: 'Accepted (untracked ticket request)',
       };
+    }
     if (payment.status !== PaymentStatus.PENDING) {
       return { ResultCode: 0, ResultDesc: 'Already processed' };
     }
@@ -212,6 +223,13 @@ export class TicketStkPaymentService {
           },
         });
         if (updated.count) {
+          if (payment.bookingId) {
+            await this.bookings.failPendingBookingChange(
+              payment.bookingId,
+              tx,
+              resultDesc,
+            );
+          }
           await tx.paymentEvent.create({
             data: {
               bookingId: payment.bookingId,
@@ -275,6 +293,11 @@ export class TicketStkPaymentService {
           },
         });
         if (updated.count) {
+          await this.bookings.failPendingBookingChange(
+            payment.bookingId!,
+            tx,
+            'M-Pesa receipt is already attached to another payment.',
+          );
           await tx.paymentEvent.create({
             data: {
               bookingId: payment.bookingId,
@@ -305,6 +328,11 @@ export class TicketStkPaymentService {
           },
         });
         if (updated.count) {
+          await this.bookings.failPendingBookingChange(
+            payment.bookingId!,
+            tx,
+            `Expected KES ${payment.amountKes}, received KES ${Math.round(amountKes)}`,
+          );
           await tx.paymentEvent.create({
             data: {
               bookingId: payment.bookingId,
@@ -353,6 +381,11 @@ export class TicketStkPaymentService {
               reason: 'M-Pesa receipt is already allocated to another booking.',
             },
           });
+          await this.bookings.failPendingBookingChange(
+            payment.bookingId!,
+            tx,
+            'M-Pesa receipt is already allocated to another booking.',
+          );
           return 'receipt-conflict';
         }
 
@@ -397,7 +430,15 @@ export class TicketStkPaymentService {
             verificationNote: 'Confirmed via central M-Pesa STK callback.',
           },
         });
-        await this.bookings.confirmBookingPayment(payment.bookingId!, tx);
+        const lateChangePayment =
+          await this.bookings.creditLateBookingChangePayment(
+            payment.bookingId!,
+            Math.round(amountKes),
+            tx,
+          );
+        if (!lateChangePayment) {
+          await this.bookings.confirmBookingPayment(payment.bookingId!, tx);
+        }
         await tx.paymentEvent.create({
           data: {
             bookingId: payment.bookingId,
@@ -409,8 +450,27 @@ export class TicketStkPaymentService {
             metadata: { checkoutRequestId },
           },
         });
-        return 'allocated';
+        return lateChangePayment ? 'credited-late-transfer' : 'allocated';
       });
+      if (allocationResult === 'credited-late-transfer') {
+        const booking = await this.prisma.booking.findUnique({
+          where: { id: payment.bookingId },
+          select: { attendeeId: true },
+        });
+        if (booking) {
+          await this.notifications.create({
+            userId: booking.attendeeId,
+            type: 'PAYMENT_CREDITED_TO_PROMO',
+            title: 'Payment credited to promo balance',
+            message: `Your event-change payment of KES ${Math.round(amountKes)} arrived after the hold expired and was added to your non-refundable promo balance.`,
+            metadata: { bookingId: payment.bookingId },
+          });
+        }
+        return {
+          ResultCode: 0,
+          ResultDesc: 'Late event-change payment credited to promo balance',
+        };
+      }
       if (allocationResult !== 'allocated') {
         return {
           ResultCode: 0,

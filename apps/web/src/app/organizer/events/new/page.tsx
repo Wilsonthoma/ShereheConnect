@@ -195,13 +195,13 @@ export default function CreateEventPage() {
   );
 
   const [saving, setSaving] = useState(false);
-  const [upgradeMessage, setUpgradeMessage] = useState('');
   const [step, setStep] = useState(1);
   const [copiedPin, setCopiedPin] = useState(false);
 
   const [gateLoading, setGateLoading] = useState(true);
   const [isAllowed, setIsAllowed] = useState(false);
   const [kycStatus, setKycStatus] = useState<string | null>(null);
+  const [gateError, setGateError] = useState<string | null>(null);
 
   const [pinnedCoords, setPinnedCoords] = useState<GeoCoords | null>(null);
   const [pinnedPlaceName, setPinnedPlaceName] = useState<string | null>(null);
@@ -245,7 +245,13 @@ export default function CreateEventPage() {
         setKycStatus(status);
         if (status === 'VERIFIED') setIsAllowed(true);
       })
-      .catch(() => {})
+      .catch((error: unknown) => {
+        setGateError(
+          error instanceof Error
+            ? error.message
+            : 'Could not check organizer verification status.',
+        );
+      })
       .finally(() => setGateLoading(false));
   }, []);
 
@@ -434,14 +440,13 @@ export default function CreateEventPage() {
             isActive: true,
           };
         }),
-      } as unknown as CreateEventPayload;
+      } satisfies CreateEventPayload;
 
       const event = await organizerEventsApi.create(token, payload);
       toast.success('Event created!', 'Redirecting...');
       router.push(`/organizer/events/${event.id}`);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unknown error';
-      if (message.toLowerCase().includes('reached the limit')) setUpgradeMessage(message);
       toast.error('Save failed', message);
     } finally {
       setSaving(false);
@@ -454,6 +459,29 @@ export default function CreateEventPage() {
     }`;
 
   if (gateLoading) return <FullPageLoader message="Checking event access..." />;
+  if (gateError) {
+    return (
+      <div
+        role="alert"
+        className="mx-auto mt-10 max-w-2xl rounded-2xl border border-red-200 bg-white p-8 text-center dark:border-red-900 dark:bg-slate-900"
+      >
+        <h2 className="heading-display text-2xl text-slate-900 dark:text-white">
+          Could not check event access
+        </h2>
+        <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
+          {gateError}
+        </p>
+        <Button
+          type="button"
+          variant="outline"
+          className="mt-5"
+          onClick={() => window.location.reload()}
+        >
+          Retry
+        </Button>
+      </div>
+    );
+  }
   if (!isAllowed) {
     return (
       <div className="max-w-2xl mx-auto mt-10">
@@ -504,15 +532,6 @@ export default function CreateEventPage() {
       <h1 className="heading-display text-2xl md:text-3xl text-slate-800 dark:text-slate-100">
         Create Event
       </h1>
-
-      {upgradeMessage && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
-          <p className="text-sm">{upgradeMessage}</p>
-          <Link href="/organizer/subscription" className="inline-flex items-center gap-2 text-sm font-bold text-amber-800 hover:underline dark:text-amber-200">
-            View plans <ArrowRight className="h-4 w-4" />
-          </Link>
-        </div>
-      )}
 
       <div className="flex items-center gap-3 mb-8">
         {[1, 2, 3].map((s) => (

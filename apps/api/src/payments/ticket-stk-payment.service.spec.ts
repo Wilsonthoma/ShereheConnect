@@ -24,14 +24,23 @@ describe('TicketStkPaymentService', () => {
     booking: { update: jest.fn() },
   };
   const prismaMock = {
-    payment: { findFirst: jest.fn() },
+    payment: { findFirst: jest.fn(), create: jest.fn() },
     booking: { findUnique: jest.fn() },
+    paymentEvent: { create: jest.fn() },
     $transaction: jest.fn(
       async (callback: (tx: typeof txMock) => Promise<unknown>) =>
         callback(txMock),
     ),
   };
-  const bookingsMock = { confirmBookingPayment: jest.fn() };
+  const darajaMock = {
+    formatMsisdn: jest.fn(),
+    initiateStkPush: jest.fn(),
+  };
+  const bookingsMock = {
+    confirmBookingPayment: jest.fn(),
+    failPendingBookingChange: jest.fn(),
+    creditLateBookingChangePayment: jest.fn(),
+  };
   const notificationsMock = { create: jest.fn() };
   let service: TicketStkPaymentService;
 
@@ -64,13 +73,43 @@ describe('TicketStkPaymentService', () => {
     txMock.booking.update.mockResolvedValue({});
     prismaMock.booking.findUnique.mockResolvedValue({ attendeeId: 'user-1' });
     bookingsMock.confirmBookingPayment.mockResolvedValue({});
+    bookingsMock.failPendingBookingChange.mockResolvedValue(undefined);
+    bookingsMock.creditLateBookingChangePayment.mockResolvedValue(null);
     notificationsMock.create.mockResolvedValue({});
     service = new TicketStkPaymentService(
       prismaMock as unknown as PrismaService,
-      {} as DarajaService,
+      darajaMock as unknown as DarajaService,
       bookingsMock as unknown as BookingsService,
       notificationsMock as unknown as NotificationsService,
     );
+  });
+
+  it('starts central STK for an in-hold booking in the legacy verification state', async () => {
+    prismaMock.booking.findUnique.mockResolvedValueOnce({
+      id: 'booking-1',
+      attendeeId: 'user-1',
+      bookingReference: 'SHC-1001',
+      totalAmountKes: 1000,
+      status: 'PENDING_VERIFICATION',
+      expiresAt: new Date(Date.now() + 30_000),
+      event: { title: 'Community Concert' },
+    });
+    prismaMock.payment.findFirst.mockReset().mockResolvedValueOnce(null);
+    darajaMock.formatMsisdn.mockReturnValue('254712345678');
+    darajaMock.initiateStkPush.mockResolvedValue({
+      CheckoutRequestID: 'checkout-1',
+      MerchantRequestID: 'merchant-1',
+      CustomerMessage: 'Prompt sent',
+    });
+    prismaMock.payment.create.mockResolvedValue({ id: 'payment-1' });
+    prismaMock.paymentEvent.create.mockResolvedValue({});
+
+    await expect(
+      service.initiate('user-1', 'booking-1', '0712345678'),
+    ).resolves.toMatchObject({
+      paymentId: 'payment-1',
+      checkoutRequestId: 'checkout-1',
+    });
   });
 
   it('allocates successful STK receipts and confirms the booking atomically', async () => {

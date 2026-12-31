@@ -149,6 +149,14 @@ describe('PayoutService monthly commission', () => {
           amountKes: netKes,
         }),
       );
+      expect(prismaMock.booking.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            confirmedAt: { lt: expect.any(Date) },
+            event: { endsAt: { lt: expect.any(Date) } },
+          }),
+        }),
+      );
     },
   );
 });

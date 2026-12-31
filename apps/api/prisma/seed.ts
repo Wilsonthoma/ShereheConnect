@@ -31,36 +31,10 @@ async function main() {
     console.log(`Seeded admin user: ${adminEmail}`);
   }
 
-  // ---------- SUBSCRIPTION PLANS (INCLUDES 50 KES STARTER PLAN) ----------
-  await prisma.subscriptionPlan.upsert({
+  // ---------- OPTIONAL PAID SUBSCRIPTION PLANS ----------
+  await prisma.subscriptionPlan.updateMany({
     where: { code: 'STARTER' },
-    update: {
-      name: 'Starter',
-      priceKes: 50,
-      billingInterval: BillingInterval.MONTHLY,
-      maxEventsPerMonth: 2,
-      maxAttendeesEvent: 100,
-      features: {
-        stkPush: true,
-        prioritySupport: false,
-        analytics: 'basic',
-      },
-      isActive: true,
-    },
-    create: {
-      code: 'STARTER',
-      name: 'Starter',
-      priceKes: 50,
-      billingInterval: BillingInterval.MONTHLY,
-      maxEventsPerMonth: 2,
-      maxAttendeesEvent: 100,
-      features: {
-        stkPush: true,
-        prioritySupport: false,
-        analytics: 'basic',
-      },
-      isActive: true,
-    },
+    data: { isActive: false },
   });
 
   await prisma.subscriptionPlan.upsert({

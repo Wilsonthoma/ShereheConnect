@@ -108,7 +108,7 @@ export class AdminOrganizersService {
 
     let message =
       dto.kycStatus === KycStatus.VERIFIED
-        ? 'Your KYC has been approved. Please choose a subscription plan and complete payment to start creating events.'
+        ? 'Your KYC has been approved. You can now create events without a subscription. An optional subscription gives you reduced ticket commission and plan benefits.'
         : dto.kycStatus === KycStatus.REJECTED
           ? 'Your KYC application was rejected. Please check the feedback.'
           : isSuspended

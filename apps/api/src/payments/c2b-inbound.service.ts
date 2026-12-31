@@ -6,7 +6,22 @@ import { assertMpesaCallbackSecret } from '../common/mpesa-callback-auth';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BookingsService } from '../bookings/bookings.service';
-import type { C2bCallbackPayload } from './c2b-ticket-payment.service';
+
+export interface C2bCallbackPayload {
+  TransactionType?: string;
+  TransID?: string;
+  TransTime?: string;
+  TransAmount?: string | number;
+  BusinessShortCode?: string;
+  BillRefNumber?: string;
+  InvoiceNumber?: string;
+  OrgAccountBalance?: string;
+  ThirdPartyTransID?: string;
+  MSISDN?: string;
+  FirstName?: string;
+  MiddleName?: string;
+  LastName?: string;
+}
 
 @Injectable()
 export class C2bInboundService {
@@ -94,7 +109,7 @@ export class C2bInboundService {
     const booking = accountRef
       ? await this.prisma.booking.findFirst({
           where: { bookingReference: { equals: accountRef, mode: 'insensitive' } },
-          select: { id: true, bookingReference: true, attendeeId: true, totalAmountKes: true, status: true, expiresAt: true, claimedReceiptCode: true },
+          select: { id: true, bookingReference: true, attendeeId: true, totalAmountKes: true, amountDueKes: true, status: true, expiresAt: true, claimedReceiptCode: true },
         })
       : null;
 
@@ -111,7 +126,7 @@ export class C2bInboundService {
       return { ResultCode: '0', ResultDesc: 'Processed' };
     }
 
-    if (amountKes < booking.totalAmountKes) {
+    if (amountKes < booking.amountDueKes) {
       await this.prisma.$transaction(async (tx) => {
         await tx.mpesaLedgerTransaction.update({ where: { id: ledger.id }, data: { status: MpesaLedgerStatus.DISPUTED } });
         await tx.paymentClaim.create({
@@ -121,7 +136,7 @@ export class C2bInboundService {
             ledgerTxId: ledger.id,
             receiptCode: receipt,
             smsSha256: createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
-            mismatchReason: `Amount KES ${amountKes} is less than booking total KES ${booking.totalAmountKes}`,
+            mismatchReason: `Amount KES ${amountKes} is less than amount due KES ${booking.amountDueKes}`,
             status: PaymentClaimStatus.REJECTED,
           },
         });

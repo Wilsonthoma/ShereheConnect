@@ -21,12 +21,17 @@ export class OrganizerService {
   ) {}
 
   async getOwnProfile(userId: string) {
+    const now = new Date();
     const profile = await this.prisma.organizerProfile.findUnique({
       where: { userId },
       include: {
         paymentMethods: { orderBy: { createdAt: 'desc' } },
         subscriptions: {
-          where: { status: 'ACTIVE' },
+          where: {
+            status: 'ACTIVE',
+            currentPeriodStart: { lte: now },
+            currentPeriodEnd: { gt: now },
+          },
           orderBy: { createdAt: 'desc' },
           take: 1,
           include: { plan: true },
@@ -105,12 +110,17 @@ export class OrganizerService {
   }
 
   async getSubscriptionOverview(userId: string) {
+    const now = new Date();
     const profile = await this.prisma.organizerProfile.findUnique({
       where: { userId },
       select: {
         id: true,
         subscriptions: {
-          where: { status: 'ACTIVE' },
+          where: {
+            status: 'ACTIVE',
+            currentPeriodStart: { lte: now },
+            currentPeriodEnd: { gt: now },
+          },
           orderBy: { createdAt: 'desc' },
           take: 1,
           include: { plan: true },
@@ -119,7 +129,6 @@ export class OrganizerService {
     });
     if (!profile) throw new NotFoundException('Organizer profile not found');
 
-    const now = new Date();
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
     const startOfNextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
     const [eventsThisMonth, plans] = await Promise.all([

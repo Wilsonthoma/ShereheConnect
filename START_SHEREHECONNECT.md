@@ -26,13 +26,12 @@ Start-Process powershell -ArgumentList "-NoExit", "-Command", "ngrok http --url=
 
 
 
-#5.darajasim (All Plans: 50, 1500, 4500 KES)
+#5.darajasim (Paid Plans: 1500, 4500 KES)
 
 cd C:\projects\ShereheConnect
 npx darajasim trigger --help
 
 $plans = @(
-  @{ Name = "STARTER"; Amount = 50 },
   @{ Name = "PRO"; Amount = 1500 },
   @{ Name = "BUSINESS"; Amount = 4500 }
 )
@@ -67,7 +66,7 @@ PORT=3000 pnpm run dev
 #4. ngrok
 ngrok http --url=sauna-heaving-freight.ngrok-free.dev 3001
 
-#5.  darajasim (All Plans: 50, 1500, 4500 KES)
+#5.  darajasim (Paid Plans: 1500, 4500 KES)
 
 cd /path/to/ShereheConnect
 npx darajasim trigger --help

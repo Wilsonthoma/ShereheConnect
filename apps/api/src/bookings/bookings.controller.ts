@@ -14,6 +14,7 @@ import { CreateBookingDto } from './dto/create-booking.dto';
 import { BookingFilterDto } from './dto/booking-filter.dto';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
 import { CheckInTicketDto } from './dto/check-in-ticket.dto';
+import { ChangeBookingEventDto } from './dto/change-booking-event.dto';
 import { VerifyMpesaDto } from './dto/verify-mpesa.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -38,6 +39,11 @@ export class BookingsController {
   @Get('my')
   listMyBookings(@CurrentUser() user: any, @Query() filter: BookingFilterDto) {
     return this.bookingsService.listMyBookings(user.id, filter);
+  }
+
+  @Get('promo-balance')
+  getPromoBalance(@CurrentUser() user: any) {
+    return this.bookingsService.getPromoBalance(user.id);
   }
 
   @Get('event/:eventId')
@@ -104,6 +110,24 @@ export class BookingsController {
   @Get(':id/payment-info')
   getBookingPaymentInfo(@CurrentUser() user: any, @Param('id') id: string) {
     return this.bookingsService.getBookingPaymentInfo(id, user.id, user.role);
+  }
+
+  @Post(':id/change-event/preview')
+  previewBookingChange(
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: ChangeBookingEventDto,
+  ) {
+    return this.bookingsService.previewBookingChange(user.id, id, dto);
+  }
+
+  @Post(':id/change-event')
+  changeBookingEvent(
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: ChangeBookingEventDto,
+  ) {
+    return this.bookingsService.changeBookingEvent(user.id, id, dto);
   }
 
   @Post(':id/stk-push')

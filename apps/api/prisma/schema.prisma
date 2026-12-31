@@ -93,6 +93,20 @@ enum BookingStatus {
   CHECKED_IN
 }
 
+enum BookingChangeStatus {
+  PENDING_PAYMENT
+  COMPLETED
+  FAILED
+  EXPIRED
+}
+
+enum PromoBalanceTransactionType {
+  BOOKING_APPLIED
+  TRANSFER_APPLIED
+  TRANSFER_CREDIT
+  TRANSFER_RESTORED
+}
+
 enum PaymentType {
   TICKET_PAYMENT
   SUBSCRIPTION_PAYMENT
@@ -175,6 +189,7 @@ model User {
   role             UserRole   @default(ATTENDEE)
   status           UserStatus @default(ACTIVE)
   suspensionReason String?    @map("suspension_reason") @db.Text
+  promoBalanceKes  Int        @default(0) @map("promo_balance_kes")
 
   emailVerified Boolean @default(false) @map("email_verified")
   phoneVerified Boolean @default(false) @map("phone_verified")
@@ -199,13 +214,14 @@ model User {
   organizerProfile    OrganizerProfile?
   bookings            Booking[]
   paymentClaims       PaymentClaim[]
-  approvedEvents      Event[]            @relation("EventApprover")
+  approvedEvents      Event[]                   @relation("EventApprover")
   eventReviews        EventReview[]
-  scannedTickets      ETicket[]          @relation("TicketScanner")
+  scannedTickets      ETicket[]                 @relation("TicketScanner")
   notifications       Notification[]
   auditLogs           AuditLog[]
-  organizerKycReviews OrganizerProfile[] @relation("KycReviewer")
+  organizerKycReviews OrganizerProfile[]        @relation("KycReviewer")
   loginSessions       LoginSession[]
+  promoTransactions   PromoBalanceTransaction[]
 
   @@index([role])
   @@index([status])
@@ -446,6 +462,8 @@ model Booking {
   occupantsCount     Int              @default(1) @map("occupants_count")
   unitPriceKes       Int              @map("unit_price_kes")
   totalAmountKes     Int              @map("total_amount_kes")
+  amountDueKes       Int              @default(0) @map("amount_due_kes")
+  promoAppliedKes    Int              @default(0) @map("promo_applied_kes")
   status             BookingStatus    @default(PENDING)
   claimedReceiptCode String?          @unique @map("claimed_receipt_code") @db.VarChar(50)
   verificationNote   String?          @map("verification_note") @db.Text
@@ -469,6 +487,9 @@ model Booking {
   verificationAttempts PaymentVerificationAttempt[]
   payout               OrganizerPayout?             @relation(fields: [payoutId], references: [id], onDelete: SetNull)
   payoutLedgerEntries  PayoutLedgerEntry[]
+  sourceChanges        BookingChange[]              @relation("BookingChangeSource")
+  targetChange         BookingChange?               @relation("BookingChangeTarget")
+  promoTransactions    PromoBalanceTransaction[]
 
   @@index([attendeeId, createdAt])
   @@index([attendeeId, eventId, status])
@@ -476,6 +497,49 @@ model Booking {
   @@index([status, expiresAt])
   @@index([ticketTierId])
   @@map("bookings")
+}
+
+model BookingChange {
+  id               String              @id @default(uuid()) @db.Uuid
+  sourceBookingId  String              @map("source_booking_id") @db.Uuid
+  targetBookingId  String              @unique @map("target_booking_id") @db.Uuid
+  status           BookingChangeStatus @default(PENDING_PAYMENT)
+  sourceValueKes   Int                 @map("source_value_kes")
+  targetValueKes   Int                 @map("target_value_kes")
+  promoAppliedKes  Int                 @default(0) @map("promo_applied_kes")
+  additionalDueKes Int                 @default(0) @map("additional_due_kes")
+  promoCreditKes   Int                 @default(0) @map("promo_credit_kes")
+  expiresAt        DateTime            @map("expires_at") @db.Timestamptz
+  completedAt      DateTime?           @map("completed_at") @db.Timestamptz
+  createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime            @updatedAt @map("updated_at") @db.Timestamptz
+
+  sourceBooking     Booking                   @relation("BookingChangeSource", fields: [sourceBookingId], references: [id], onDelete: Restrict)
+  targetBooking     Booking                   @relation("BookingChangeTarget", fields: [targetBookingId], references: [id], onDelete: Restrict)
+  promoTransactions PromoBalanceTransaction[]
+
+  @@index([sourceBookingId, status])
+  @@index([status, expiresAt])
+  @@map("booking_changes")
+}
+
+model PromoBalanceTransaction {
+  id              String                      @id @default(uuid()) @db.Uuid
+  userId          String                      @map("user_id") @db.Uuid
+  bookingId       String?                     @map("booking_id") @db.Uuid
+  bookingChangeId String?                     @map("booking_change_id") @db.Uuid
+  type            PromoBalanceTransactionType
+  amountKes       Int                         @map("amount_kes")
+  createdAt       DateTime                    @default(now()) @map("created_at") @db.Timestamptz
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  booking       Booking?       @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  bookingChange BookingChange? @relation(fields: [bookingChangeId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([bookingId])
+  @@index([bookingChangeId])
+  @@map("promo_balance_transactions")
 }
 
 // ---------- PAYMENTS & MPESA LEDGER ----------

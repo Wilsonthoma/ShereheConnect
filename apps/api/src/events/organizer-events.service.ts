@@ -71,18 +71,10 @@ export class OrganizerEventsService {
   async create(userId: string, dto: CreateEventDto) {
     const organizerId = await this.getOrganizerProfileId(userId);
 
-    // ── GATE 1: Check KYC, Subscription, and Payment Method ──
+    // Event creation requires verified KYC; subscriptions only affect commission.
     const profile = await this.prisma.organizerProfile.findUnique({
       where: { id: organizerId },
-      include: {
-        subscriptions: {
-          where: { status: 'ACTIVE' },
-          include: { plan: true },
-        },
-        paymentMethods: {
-          where: { isActive: true },
-        },
-      },
+      select: { kycStatus: true },
     });
 
     if (!profile || profile.kycStatus !== 'VERIFIED') {
@@ -91,72 +83,16 @@ export class OrganizerEventsService {
       );
     }
 
-    const activeSub = profile.subscriptions[0];
-    if (!activeSub) {
-      throw new ForbiddenException(
-        'You need an active subscription to create events.',
-      );
-    }
-
-    if (profile.paymentMethods.length === 0) {
-      throw new ForbiddenException(
-        'You need at least one approved payment method to sell tickets.',
-      );
-    }
-
-    const ticketSeatCapacity = (dto.ticketTiers ?? []).reduce(
-      (total, tier: any) => {
-        const groupInfo = this.normalizeTierGroupFields(tier);
-        const qty = Number(tier.quantityTotal ?? 0);
-        return total + qty * groupInfo.occupantsPerUnit;
-      },
-      0,
-    );
+    const ticketSeatCapacity = dto.ticketTiers.reduce((total, tier) => {
+      const groupInfo = this.normalizeTierGroupFields(tier);
+      const qty = Number(tier.quantityTotal ?? 0);
+      return total + qty * groupInfo.occupantsPerUnit;
+    }, 0);
 
     const requestedTotalTickets =
-      (dto as any).totalTicketsAvailable ??
-      dto.maxAttendees ??
-      ticketSeatCapacity;
+      dto.totalTicketsAvailable ?? dto.maxAttendees ?? ticketSeatCapacity;
 
-    // Use the explicit attendee cap when provided; only fall back to seat capacity
-    // when maxAttendees is omitted so group/bundle multipliers don't falsely trip the plan cap.
-    const eventCapacity = dto.maxAttendees ?? requestedTotalTickets;
-
-    if (
-      activeSub.plan.maxAttendeesEvent !== null &&
-      eventCapacity > activeSub.plan.maxAttendeesEvent
-    ) {
-      throw new ForbiddenException(
-        `Your ${activeSub.plan.code} plan allows a maximum of ${activeSub.plan.maxAttendeesEvent} attendees per event. Please upgrade to increase capacity.`,
-      );
-    }
-
-    // ── GATE 2: Check Monthly Limit for the Plan ──
-    if (activeSub.plan.maxEventsPerMonth !== null) {
-      const now = new Date();
-      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-      const startOfNextMonth = new Date(
-        now.getFullYear(),
-        now.getMonth() + 1,
-        1,
-      );
-
-      const eventsThisMonth = await this.prisma.event.count({
-        where: {
-          organizerId,
-          status: { notIn: ['CANCELLED'] },
-          createdAt: { gte: startOfMonth, lt: startOfNextMonth },
-        },
-      });
-
-      if (eventsThisMonth >= activeSub.plan.maxEventsPerMonth) {
-        throw new ForbiddenException(
-          `You have reached the limit of ${activeSub.plan.maxEventsPerMonth} events per month on the ${activeSub.plan.code} plan. Please upgrade to continue.`,
-        );
-      }
-    }
-
-    // ── Proceed to create event ──
+    // Subscriptions affect commission, not event creation or event capacity.
     const slug = await this.events.generateSlug(dto.title);
     const resolvedCategoryId = await this.resolveCategoryId(dto.categoryId);
 
@@ -180,12 +116,12 @@ export class OrganizerEventsService {
           requestedTotalTickets,
           ticketSeatCapacity,
         ),
-        allowGroupBookings: Boolean((dto as any).allowGroupBookings),
+        allowGroupBookings: Boolean(dto.allowGroupBookings),
         isFeatured: dto.isFeatured ?? false,
         eventFeatures: dto.eventFeatures ?? [],
         status: 'DRAFT',
         ticketTiers: {
-          create: dto.ticketTiers.map((tier: any, i) => {
+          create: dto.ticketTiers.map((tier, i) => {
             const groupInfo = this.normalizeTierGroupFields(tier);
             return {
               name: tier.name,

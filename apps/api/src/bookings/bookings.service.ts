@@ -6,6 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
+  BookingChangeStatus,
   BookingStatus,
   EventStatus,
   GroupPricingMode,
@@ -15,6 +16,7 @@ import {
   PaymentMethodType,
   PaymentStatus,
   PaymentType,
+  PromoBalanceTransactionType,
   Prisma,
   TicketStatus,
 } from '@prisma/client';
@@ -25,6 +27,7 @@ import { CreateBookingDto } from './dto/create-booking.dto';
 import { BookingFilterDto } from './dto/booking-filter.dto';
 import { CancelBookingDto } from './dto/cancel-booking.dto';
 import { CheckInTicketDto } from './dto/check-in-ticket.dto';
+import { ChangeBookingEventDto } from './dto/change-booking-event.dto';
 
 const HOLD_MINUTES = 5;
 const EXPIRY_SWEEP_COOLDOWN_MS = 5000;
@@ -76,6 +79,33 @@ const TICKET_SELECT = {
 type BookingSeatSource = {
   quantity: number;
   occupantsCount?: number | null;
+};
+
+type BookingConfirmationResult = {
+  id: string;
+  bookingReference: string;
+  attendeeId: string;
+  eventId: string;
+  ticketTierId: string;
+  quantity: number;
+  occupantsCount: number;
+  totalAmountKes: number;
+  amountDueKes: number;
+  promoAppliedKes: number;
+  status: BookingStatus;
+  confirmedAt: Date | null;
+  eTickets: Array<{
+    id: string;
+    bookingId: string;
+    ticketIndex: number;
+    ticketCode: string;
+    qrToken: string;
+    guestName: string | null;
+    guestPhone: string | null;
+    status: TicketStatus;
+    issuedAt: Date;
+    scannedAt: Date | null;
+  }>;
 };
 
 type PaymentMethodCandidate = {
@@ -483,8 +513,8 @@ export class BookingsService {
       quantity: number;
       occupantsCount: number;
     }>,
-  ): Promise<void> {
-    if (bookings.length === 0) return;
+  ): Promise<number> {
+    if (bookings.length === 0) return 0;
 
     const updated = await tx.booking.updateMany({
       where: {
@@ -496,7 +526,12 @@ export class BookingsService {
         cancellationReason: `${HOLD_MINUTES}-minute reservation hold expired`,
       },
     });
-    if (updated.count === 0) return;
+    if (updated.count === 0) return 0;
+
+    await this.restoreExpiredBookingChanges(
+      tx,
+      bookings.map((booking) => booking.id),
+    );
 
     const seatsByTier = new Map<string, number>();
     for (const booking of bookings) {
@@ -512,6 +547,52 @@ export class BookingsService {
         this.releaseReservation(tx, tierId, seats),
       ),
     );
+    return updated.count;
+  }
+
+  private async restoreExpiredBookingChanges(
+    tx: Prisma.TransactionClient,
+    bookingIds: string[],
+  ): Promise<void> {
+    const changes = await tx.bookingChange.findMany({
+      where: {
+        targetBookingId: { in: bookingIds },
+        status: BookingChangeStatus.PENDING_PAYMENT,
+      },
+      select: {
+        id: true,
+        targetBookingId: true,
+        promoAppliedKes: true,
+        targetBooking: { select: { attendeeId: true } },
+      },
+    });
+
+    for (const change of changes) {
+      const updated = await tx.bookingChange.updateMany({
+        where: {
+          id: change.id,
+          status: BookingChangeStatus.PENDING_PAYMENT,
+        },
+        data: { status: BookingChangeStatus.EXPIRED },
+      });
+      if (!updated.count) continue;
+
+      if (change.promoAppliedKes > 0) {
+        await tx.user.update({
+          where: { id: change.targetBooking.attendeeId },
+          data: { promoBalanceKes: { increment: change.promoAppliedKes } },
+        });
+        await tx.promoBalanceTransaction.create({
+          data: {
+            userId: change.targetBooking.attendeeId,
+            bookingId: change.targetBookingId,
+            bookingChangeId: change.id,
+            type: PromoBalanceTransactionType.TRANSFER_RESTORED,
+            amountKes: change.promoAppliedKes,
+          },
+        });
+      }
+    }
   }
 
   private async expireSingleBookingIfDue(bookingId: string): Promise<void> {
@@ -539,21 +620,23 @@ export class BookingsService {
     ticketTierId?: string;
     attendeeId?: string;
     force?: boolean;
-  }): Promise<void> {
+    now?: Date;
+  }): Promise<number> {
     const isScoped = Boolean(
       filter?.eventId || filter?.ticketTierId || filter?.attendeeId,
     );
-    const nowMs = Date.now();
+    const now = filter?.now ?? new Date();
+    const nowMs = now.getTime();
 
     if (!isScoped && !filter?.force) {
-      if (nowMs - this.lastGlobalSweepAt < EXPIRY_SWEEP_COOLDOWN_MS) return;
+      if (nowMs - this.lastGlobalSweepAt < EXPIRY_SWEEP_COOLDOWN_MS) return 0;
       this.lastGlobalSweepAt = nowMs;
     }
 
     const expiredBookings = await this.prisma.booking.findMany({
       where: {
         status: BookingStatus.PENDING,
-        expiresAt: { lte: new Date(nowMs) },
+        expiresAt: { lte: now },
         ...(filter?.eventId ? { eventId: filter.eventId } : {}),
         ...(filter?.ticketTierId ? { ticketTierId: filter.ticketTierId } : {}),
         ...(filter?.attendeeId ? { attendeeId: filter.attendeeId } : {}),
@@ -565,11 +648,11 @@ export class BookingsService {
         occupantsCount: true,
       },
     });
-    if (expiredBookings.length === 0) return;
+    if (expiredBookings.length === 0) return 0;
 
-    await this.prisma.$transaction(async (tx) => {
-      await this.expireBookingsInTx(tx, expiredBookings);
-    });
+    return this.prisma.$transaction((tx) =>
+      this.expireBookingsInTx(tx, expiredBookings),
+    );
   }
 
   async createBooking(attendeeId: string, dto: CreateBookingDto) {
@@ -582,6 +665,16 @@ export class BookingsService {
     const expiresAt = new Date(now.getTime() + HOLD_MINUTES * 60 * 1000);
 
     const booking = await this.prisma.$transaction(async (tx) => {
+      const [account] = await tx.$queryRaw<
+        Array<{ promo_balance_kes: number }>
+      >`
+        SELECT promo_balance_kes
+        FROM users
+        WHERE id = ${attendeeId}::uuid
+        FOR UPDATE
+      `;
+      if (!account) throw new NotFoundException('Attendee account not found');
+
       const event = await tx.event.findUnique({
         where: { id: dto.eventId },
         select: {
@@ -704,7 +797,13 @@ export class BookingsService {
       const totalAmountKes = isBundleFixed
         ? unitPriceKes * dto.quantity
         : unitPriceKes * seatsRequested;
+      const promoAppliedKes = Math.min(
+        account.promo_balance_kes,
+        totalAmountKes,
+      );
+      const amountDueKes = totalAmountKes - promoAppliedKes;
       const isFree = totalAmountKes === 0;
+      const isCovered = amountDueKes === 0;
 
       const created = await tx.booking.create({
         data: {
@@ -716,9 +815,11 @@ export class BookingsService {
           occupantsCount: seatsRequested,
           unitPriceKes,
           totalAmountKes,
-          status: isFree ? BookingStatus.CONFIRMED : BookingStatus.PENDING,
+          amountDueKes,
+          promoAppliedKes,
+          status: isCovered ? BookingStatus.CONFIRMED : BookingStatus.PENDING,
           expiresAt,
-          confirmedAt: isFree ? now : null,
+          confirmedAt: isCovered ? now : null,
         },
         select: {
           id: true,
@@ -730,6 +831,8 @@ export class BookingsService {
           occupantsCount: true,
           unitPriceKes: true,
           totalAmountKes: true,
+          amountDueKes: true,
+          promoAppliedKes: true,
           status: true,
           claimedReceiptCode: true,
           verificationNote: true,
@@ -752,6 +855,21 @@ export class BookingsService {
         },
       });
 
+      if (promoAppliedKes > 0) {
+        await tx.user.update({
+          where: { id: attendeeId },
+          data: { promoBalanceKes: { decrement: promoAppliedKes } },
+        });
+        await tx.promoBalanceTransaction.create({
+          data: {
+            userId: attendeeId,
+            bookingId: created.id,
+            type: PromoBalanceTransactionType.BOOKING_APPLIED,
+            amountKes: -promoAppliedKes,
+          },
+        });
+      }
+
       await this.logPaymentEvent(tx, {
         bookingId: created.id,
         eventType: 'BOOKING_CREATED',
@@ -764,10 +882,12 @@ export class BookingsService {
           quantity: dto.quantity,
           occupantsCount: seatsRequested,
           isFree,
+          promoAppliedKes,
+          amountDueKes,
         },
       });
 
-      if (isFree) {
+      if (isCovered) {
         await this.confirmReservationToSold(
           tx,
           lockedTier.id,
@@ -787,7 +907,7 @@ export class BookingsService {
       type: isConfirmed ? 'BOOKING_CONFIRMED' : 'BOOKING_CREATED',
       title: isConfirmed ? 'Ticket Confirmed' : 'Ticket Reservation Held',
       message: isConfirmed
-        ? `Your free booking ${booking.bookingReference} (${booking.occupantsCount} ticket(s)) for ${booking.event.title} is confirmed.`
+        ? `Your booking ${booking.bookingReference} (${booking.occupantsCount} ticket(s)) for ${booking.event.title} is confirmed.`
         : `Booking ${booking.bookingReference} (${booking.occupantsCount} ticket(s) under ${booking.ticketTier.name}) is reserved for ${HOLD_MINUTES} minutes. Complete payment to confirm.`,
       metadata: {
         bookingId: booking.id,
@@ -797,6 +917,661 @@ export class BookingsService {
     });
 
     return booking;
+  }
+
+  async getPromoBalance(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { promoBalanceKes: true },
+    });
+    if (!user) throw new NotFoundException('User not found');
+    return { promoBalanceKes: user.promoBalanceKes };
+  }
+
+  private async calculateBookingChangeQuote(
+    tx: Prisma.TransactionClient | PrismaService,
+    userId: string,
+    bookingId: string,
+    dto: ChangeBookingEventDto,
+  ) {
+    const sourceBooking = await tx.booking.findFirst({
+      where: { id: bookingId, attendeeId: userId },
+      select: {
+        id: true,
+        attendeeId: true,
+        eventId: true,
+        ticketTierId: true,
+        bookingReference: true,
+        quantity: true,
+        occupantsCount: true,
+        totalAmountKes: true,
+        promoAppliedKes: true,
+        status: true,
+        event: { select: { title: true, startsAt: true } },
+        eTickets: { select: { status: true } },
+        payments: {
+          where: {
+            paymentType: PaymentType.TICKET_PAYMENT,
+            status: PaymentStatus.SUCCESS,
+          },
+          select: { amountKes: true },
+        },
+        claimedLedgerRow: { select: { amountKes: true } },
+        sourceChanges: {
+          where: { status: BookingChangeStatus.PENDING_PAYMENT },
+          select: { id: true },
+        },
+      },
+    });
+    if (!sourceBooking) throw new NotFoundException('Booking not found');
+    if (sourceBooking.status !== BookingStatus.CONFIRMED) {
+      throw new BadRequestException(
+        'Only confirmed bookings can be changed to another event.',
+      );
+    }
+    if (sourceBooking.event.startsAt <= new Date()) {
+      throw new BadRequestException(
+        'A booking cannot be changed after its event has started.',
+      );
+    }
+    if (
+      sourceBooking.sourceChanges.length > 0 ||
+      sourceBooking.eventId === dto.eventId
+    ) {
+      throw new BadRequestException(
+        sourceBooking.sourceChanges.length > 0
+          ? 'A change for this booking is already being processed.'
+          : 'Choose a different event.',
+      );
+    }
+
+    const occupantsCount = this.getSeatsForBooking(sourceBooking);
+    if (
+      sourceBooking.eTickets.length !== occupantsCount ||
+      sourceBooking.eTickets.some(
+        (ticket) => ticket.status !== TicketStatus.ISSUED,
+      )
+    ) {
+      throw new BadRequestException(
+        'Only bookings with unscanned, active tickets can be changed.',
+      );
+    }
+
+    const successfulPaymentKes = sourceBooking.payments.reduce(
+      (total, payment) => total + payment.amountKes,
+      0,
+    );
+    const sourceValueKes =
+      Math.max(
+        successfulPaymentKes,
+        sourceBooking.claimedLedgerRow?.amountKes ?? 0,
+      ) + sourceBooking.promoAppliedKes;
+    if (sourceValueKes < sourceBooking.totalAmountKes) {
+      throw new BadRequestException(
+        'This booking does not have a verified full payment and cannot be changed.',
+      );
+    }
+
+    const targetEvent = await tx.event.findUnique({
+      where: { id: dto.eventId },
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        startsAt: true,
+        endsAt: true,
+        maxAttendees: true,
+        totalTicketsAvailable: true,
+        allowGroupBookings: true,
+      },
+    });
+    if (!targetEvent) throw new NotFoundException('Destination event not found');
+    if (
+      targetEvent.status !== EventStatus.APPROVED &&
+      targetEvent.status !== EventStatus.LIVE
+    ) {
+      throw new BadRequestException(
+        'The destination event is not open for bookings.',
+      );
+    }
+    const now = new Date();
+    if (targetEvent.startsAt <= now || targetEvent.endsAt <= now) {
+      throw new BadRequestException(
+        'The destination event has already started or ended.',
+      );
+    }
+
+    const targetTier = await tx.ticketTier.findFirst({
+      where: { id: dto.ticketTierId, eventId: targetEvent.id },
+      select: {
+        id: true,
+        name: true,
+        priceKes: true,
+        quantityTotal: true,
+        quantitySold: true,
+        quantityReserved: true,
+        isGroupSubgroup: true,
+        occupantsPerUnit: true,
+        pricingMode: true,
+        salesStartAt: true,
+        salesEndAt: true,
+        isActive: true,
+      },
+    });
+    if (!targetTier) {
+      throw new NotFoundException(
+        'Ticket tier not found for the destination event.',
+      );
+    }
+    if (!targetTier.isActive) {
+      throw new BadRequestException('The selected ticket tier is inactive.');
+    }
+    if (targetTier.isGroupSubgroup && !targetEvent.allowGroupBookings) {
+      throw new BadRequestException(
+        'Group bookings are not enabled for the destination event.',
+      );
+    }
+    if (targetTier.salesStartAt && now < targetTier.salesStartAt) {
+      throw new BadRequestException('Ticket sales have not started yet.');
+    }
+    if (targetTier.salesEndAt && now > targetTier.salesEndAt) {
+      throw new BadRequestException('Ticket sales for this tier have ended.');
+    }
+
+    const occupantsPerUnit = targetTier.isGroupSubgroup
+      ? Math.max(1, targetTier.occupantsPerUnit)
+      : 1;
+    if (occupantsCount % occupantsPerUnit !== 0) {
+      throw new BadRequestException(
+        `Choose a ticket tier that can accommodate all ${occupantsCount} attendees.`,
+      );
+    }
+    const quantity = occupantsCount / occupantsPerUnit;
+    const targetValueKes =
+      targetTier.isGroupSubgroup &&
+      targetTier.pricingMode === GroupPricingMode.BUNDLE_FIXED
+        ? targetTier.priceKes * quantity
+        : targetTier.priceKes * occupantsCount;
+
+    const user = await tx.user.findUnique({
+      where: { id: userId },
+      select: { promoBalanceKes: true },
+    });
+    if (!user) throw new NotFoundException('User not found');
+
+    const differenceKes = targetValueKes - sourceValueKes;
+    const promoAppliedKes = Math.min(
+      Math.max(differenceKes, 0),
+      user.promoBalanceKes,
+    );
+
+    return {
+      sourceBooking,
+      targetEvent,
+      targetTier,
+      occupantsCount,
+      quantity,
+      sourceValueKes,
+      targetValueKes,
+      promoBalanceKes: user.promoBalanceKes,
+      promoAppliedKes,
+      amountDueKes: Math.max(differenceKes - promoAppliedKes, 0),
+      promoCreditKes: Math.max(-differenceKes, 0),
+    };
+  }
+
+  async previewBookingChange(
+    userId: string,
+    bookingId: string,
+    dto: ChangeBookingEventDto,
+  ) {
+    const quote = await this.calculateBookingChangeQuote(
+      this.prisma,
+      userId,
+      bookingId,
+      dto,
+    );
+    return {
+      sourceEventTitle: quote.sourceBooking.event.title,
+      destinationEventTitle: quote.targetEvent.title,
+      occupantsCount: quote.occupantsCount,
+      quantity: quote.quantity,
+      sourceValueKes: quote.sourceValueKes,
+      targetValueKes: quote.targetValueKes,
+      promoBalanceKes: quote.promoBalanceKes,
+      promoAppliedKes: quote.promoAppliedKes,
+      amountDueKes: quote.amountDueKes,
+      promoCreditKes: quote.promoCreditKes,
+    };
+  }
+
+  async changeBookingEvent(
+    userId: string,
+    bookingId: string,
+    dto: ChangeBookingEventDto,
+  ) {
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const [account] = await tx.$queryRaw<
+          Array<{ promo_balance_kes: number }>
+        >`
+          SELECT promo_balance_kes
+          FROM users
+          WHERE id = ${userId}::uuid
+          FOR UPDATE
+        `;
+        if (!account) throw new NotFoundException('User not found');
+
+        const quote = await this.calculateBookingChangeQuote(
+          tx,
+          userId,
+          bookingId,
+          dto,
+        );
+        if (quote.promoAppliedKes > account.promo_balance_kes) {
+          throw new ConflictException(
+            'Promo balance changed. Refresh the quote and try again.',
+          );
+        }
+
+        const [lockedTier] = await tx.$queryRaw<
+          Array<{
+            id: string;
+            quantity_total: number;
+            quantity_sold: number;
+            quantity_reserved: number;
+            version: number;
+          }>
+        >`
+          SELECT id, quantity_total, quantity_sold, quantity_reserved, version
+          FROM ticket_tiers
+          WHERE id = ${quote.targetTier.id}::uuid
+            AND event_id = ${quote.targetEvent.id}::uuid
+          FOR UPDATE
+        `;
+        if (!lockedTier) {
+          throw new NotFoundException(
+            'Ticket tier not found for the destination event.',
+          );
+        }
+        const availableForTier =
+          lockedTier.quantity_total -
+          lockedTier.quantity_sold -
+          lockedTier.quantity_reserved;
+        if (quote.occupantsCount > availableForTier) {
+          throw new BadRequestException(
+            `Only ${Math.max(0, availableForTier)} ticket(s) remain in ${quote.targetTier.name}.`,
+          );
+        }
+
+        const eventCaps = [
+          quote.targetEvent.maxAttendees,
+          quote.targetEvent.totalTicketsAvailable,
+        ].filter((cap): cap is number => cap !== null && cap !== undefined);
+        if (eventCaps.length > 0) {
+          await tx.$executeRaw`
+            SELECT id FROM events
+            WHERE id = ${quote.targetEvent.id}::uuid
+            FOR UPDATE
+          `;
+          const totals = await tx.ticketTier.aggregate({
+            where: { eventId: quote.targetEvent.id },
+            _sum: { quantitySold: true, quantityReserved: true },
+          });
+          const committed =
+            (totals._sum.quantitySold ?? 0) +
+            (totals._sum.quantityReserved ?? 0);
+          if (
+            committed + quote.occupantsCount >
+            Math.min(...eventCaps)
+          ) {
+            throw new BadRequestException(
+              'The destination event does not have capacity for all attendees.',
+            );
+          }
+        }
+
+        const reserved = await tx.ticketTier.updateMany({
+          where: {
+            id: lockedTier.id,
+            version: lockedTier.version,
+          },
+          data: {
+            quantityReserved: { increment: quote.occupantsCount },
+            version: { increment: 1 },
+          },
+        });
+        if (!reserved.count) {
+          throw new ConflictException(
+            'Ticket inventory changed concurrently. Please try again.',
+          );
+        }
+
+        const now = new Date();
+        const expiresAt = new Date(now.getTime() + HOLD_MINUTES * 60 * 1000);
+        const targetBooking = await tx.booking.create({
+          data: {
+            bookingReference: this.generateReference('SHC'),
+            attendeeId: userId,
+            eventId: quote.targetEvent.id,
+            ticketTierId: quote.targetTier.id,
+            quantity: quote.quantity,
+            occupantsCount: quote.occupantsCount,
+            unitPriceKes: quote.targetTier.priceKes,
+            totalAmountKes: quote.targetValueKes,
+            amountDueKes: quote.amountDueKes,
+            promoAppliedKes: quote.promoAppliedKes,
+            status: BookingStatus.PENDING,
+            expiresAt,
+          },
+          select: {
+            id: true,
+            bookingReference: true,
+            attendeeId: true,
+            eventId: true,
+            ticketTierId: true,
+            quantity: true,
+            occupantsCount: true,
+            unitPriceKes: true,
+            totalAmountKes: true,
+            amountDueKes: true,
+            promoAppliedKes: true,
+            status: true,
+            expiresAt: true,
+          },
+        });
+        const change = await tx.bookingChange.create({
+          data: {
+            sourceBookingId: quote.sourceBooking.id,
+            targetBookingId: targetBooking.id,
+            sourceValueKes: quote.sourceValueKes,
+            targetValueKes: quote.targetValueKes,
+            promoAppliedKes: quote.promoAppliedKes,
+            additionalDueKes: quote.amountDueKes,
+            promoCreditKes: quote.promoCreditKes,
+            expiresAt,
+          },
+        });
+
+        if (quote.promoAppliedKes > 0) {
+          await tx.user.update({
+            where: { id: userId },
+            data: { promoBalanceKes: { decrement: quote.promoAppliedKes } },
+          });
+          await tx.promoBalanceTransaction.create({
+            data: {
+              userId,
+              bookingId: targetBooking.id,
+              bookingChangeId: change.id,
+              type: PromoBalanceTransactionType.TRANSFER_APPLIED,
+              amountKes: -quote.promoAppliedKes,
+            },
+          });
+        }
+
+        await this.logPaymentEvent(tx, {
+          bookingId: quote.sourceBooking.id,
+          eventType: 'BOOKING_EVENT_CHANGE_STARTED',
+          actorId: userId,
+          source: 'SYSTEM',
+          amountKes: quote.amountDueKes,
+          metadata: {
+            changeId: change.id,
+            targetBookingId: targetBooking.id,
+            targetEventId: quote.targetEvent.id,
+            targetValueKes: quote.targetValueKes,
+            promoAppliedKes: quote.promoAppliedKes,
+            promoCreditKes: quote.promoCreditKes,
+          },
+        });
+
+        const completedBooking =
+          quote.amountDueKes === 0
+            ? await this.completeBookingChange(change.id, tx)
+            : null;
+        return {
+          changeId: change.id,
+          status:
+            quote.amountDueKes === 0
+              ? BookingChangeStatus.COMPLETED
+              : BookingChangeStatus.PENDING_PAYMENT,
+          amountDueKes: quote.amountDueKes,
+          promoCreditKes: quote.promoCreditKes,
+          booking: completedBooking ?? targetBooking,
+        };
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException(
+          'A change for this booking is already being processed.',
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async completeBookingChange(
+    changeId: string,
+    tx: Prisma.TransactionClient,
+  ): Promise<BookingConfirmationResult> {
+    const change = await tx.bookingChange.findUnique({
+      where: { id: changeId },
+      select: {
+        id: true,
+        status: true,
+        sourceValueKes: true,
+        targetValueKes: true,
+        promoAppliedKes: true,
+        promoCreditKes: true,
+        sourceBooking: {
+          select: {
+            id: true,
+            attendeeId: true,
+            bookingReference: true,
+            ticketTierId: true,
+            quantity: true,
+            occupantsCount: true,
+            status: true,
+            eTickets: { select: { id: true, status: true } },
+          },
+        },
+        targetBooking: {
+          select: {
+            id: true,
+            bookingReference: true,
+            attendeeId: true,
+            eventId: true,
+          },
+        },
+      },
+    });
+    if (!change || change.status !== BookingChangeStatus.PENDING_PAYMENT) {
+      throw new ConflictException('This event change is no longer active.');
+    }
+    if (change.sourceBooking.status !== BookingStatus.CONFIRMED) {
+      throw new ConflictException(
+        'The original booking is no longer confirmed.',
+      );
+    }
+    if (
+      change.sourceBooking.eTickets.some(
+        (ticket) => ticket.status !== TicketStatus.ISSUED,
+      )
+    ) {
+      throw new ConflictException(
+        'The original tickets are no longer eligible for transfer.',
+      );
+    }
+
+    const changed = await tx.bookingChange.updateMany({
+      where: {
+        id: change.id,
+        status: BookingChangeStatus.PENDING_PAYMENT,
+      },
+      data: {
+        status: BookingChangeStatus.COMPLETED,
+        completedAt: new Date(),
+      },
+    });
+    if (!changed.count) {
+      throw new ConflictException('This event change was already processed.');
+    }
+
+    const sourceCancelled = await tx.booking.updateMany({
+      where: {
+        id: change.sourceBooking.id,
+        status: BookingStatus.CONFIRMED,
+      },
+      data: {
+        status: BookingStatus.CANCELLED,
+        cancelledAt: new Date(),
+        cancellationReason: `Changed to another event under booking ${change.targetBooking.bookingReference}`,
+      },
+    });
+    if (!sourceCancelled.count) {
+      throw new ConflictException(
+        'The original booking is no longer eligible for transfer.',
+      );
+    }
+
+    const ticketRevocation = await tx.eTicket.updateMany({
+      where: {
+        bookingId: change.sourceBooking.id,
+        status: TicketStatus.ISSUED,
+      },
+      data: { status: TicketStatus.REVOKED },
+    });
+    if (ticketRevocation.count !== change.sourceBooking.eTickets.length) {
+      throw new ConflictException(
+        'The original tickets changed while the event change was being completed.',
+      );
+    }
+
+    const sourceSeats = this.getSeatsForBooking(change.sourceBooking);
+    await tx.$executeRaw`
+      SELECT id FROM ticket_tiers
+      WHERE id = ${change.sourceBooking.ticketTierId}::uuid
+      FOR UPDATE
+    `;
+    await tx.$executeRaw`
+      UPDATE ticket_tiers
+      SET quantity_sold = GREATEST(0, quantity_sold - ${sourceSeats}),
+          version = version + 1,
+          updated_at = NOW()
+      WHERE id = ${change.sourceBooking.ticketTierId}::uuid
+    `;
+
+    const booking = await this.confirmBookingPayment(
+      change.targetBooking.id,
+      tx,
+      true,
+    );
+    if (change.promoCreditKes > 0) {
+      await tx.user.update({
+        where: { id: change.targetBooking.attendeeId },
+        data: { promoBalanceKes: { increment: change.promoCreditKes } },
+      });
+      await tx.promoBalanceTransaction.create({
+        data: {
+          userId: change.targetBooking.attendeeId,
+          bookingId: change.targetBooking.id,
+          bookingChangeId: change.id,
+          type: PromoBalanceTransactionType.TRANSFER_CREDIT,
+          amountKes: change.promoCreditKes,
+        },
+      });
+    }
+
+    await this.logPaymentEvent(tx, {
+      bookingId: change.sourceBooking.id,
+      eventType: 'BOOKING_EVENT_CHANGE_COMPLETED',
+      actorId: change.targetBooking.attendeeId,
+      source: 'SYSTEM',
+      amountKes: change.targetValueKes,
+      metadata: {
+        changeId: change.id,
+        targetBookingId: change.targetBooking.id,
+        sourceValueKes: change.sourceValueKes,
+        promoCreditKes: change.promoCreditKes,
+      },
+    });
+    await this.notifySafely({
+      userId: change.targetBooking.attendeeId,
+      type: 'BOOKING_EVENT_CHANGED',
+      title: 'Event booking changed',
+      message: `Your booking is now confirmed for the new event. Your original tickets have been revoked.${change.promoCreditKes > 0 ? ` KES ${change.promoCreditKes} has been added to your non-refundable promo balance.` : ''}`,
+      metadata: {
+        changeId: change.id,
+        sourceBookingId: change.sourceBooking.id,
+        targetBookingId: change.targetBooking.id,
+      },
+    });
+    return booking;
+  }
+
+  async failPendingBookingChange(
+    bookingId: string,
+    tx: Prisma.TransactionClient,
+    reason: string,
+  ): Promise<void> {
+    const change = await tx.bookingChange.findUnique({
+      where: { targetBookingId: bookingId },
+      select: {
+        id: true,
+        promoAppliedKes: true,
+        targetBooking: {
+          select: {
+            id: true,
+            attendeeId: true,
+            ticketTierId: true,
+            quantity: true,
+            occupantsCount: true,
+          },
+        },
+      },
+    });
+    if (!change) return;
+
+    const updated = await tx.bookingChange.updateMany({
+      where: {
+        id: change.id,
+        status: BookingChangeStatus.PENDING_PAYMENT,
+      },
+      data: { status: BookingChangeStatus.FAILED },
+    });
+    if (!updated.count) return;
+
+    const cancelled = await tx.booking.updateMany({
+      where: { id: bookingId, status: BookingStatus.PENDING },
+      data: { status: BookingStatus.CANCELLED, cancellationReason: reason },
+    });
+
+    if (change.promoAppliedKes > 0) {
+      await tx.user.update({
+        where: { id: change.targetBooking.attendeeId },
+        data: { promoBalanceKes: { increment: change.promoAppliedKes } },
+      });
+      await tx.promoBalanceTransaction.create({
+        data: {
+          userId: change.targetBooking.attendeeId,
+          bookingId,
+          bookingChangeId: change.id,
+          type: PromoBalanceTransactionType.TRANSFER_RESTORED,
+          amountKes: change.promoAppliedKes,
+        },
+      });
+    }
+
+    if (cancelled.count) {
+      await this.releaseReservation(
+        tx,
+        change.targetBooking.ticketTierId,
+        this.getSeatsForBooking(change.targetBooking),
+      );
+    }
   }
 
   async listMyBookings(attendeeId: string, filter?: BookingFilterDto) {
@@ -821,6 +1596,8 @@ export class BookingsService {
         occupantsCount: true,
         unitPriceKes: true,
         totalAmountKes: true,
+        amountDueKes: true,
+        promoAppliedKes: true,
         status: true,
         claimedReceiptCode: true,
         verificationNote: true,
@@ -829,6 +1606,10 @@ export class BookingsService {
         cancelledAt: true,
         cancellationReason: true,
         createdAt: true,
+        sourceChanges: {
+          where: { status: BookingChangeStatus.PENDING_PAYMENT },
+          select: { id: true },
+        },
         event: { select: { ...BOOKING_EVENT_SUMMARY_SELECT, address: true } },
         ticketTier: { select: BOOKING_TIER_SELECT },
         payments: {
@@ -856,6 +1637,8 @@ export class BookingsService {
         occupantsCount: true,
         unitPriceKes: true,
         totalAmountKes: true,
+        amountDueKes: true,
+        promoAppliedKes: true,
         status: true,
         claimedReceiptCode: true,
         verificationNote: true,
@@ -864,6 +1647,10 @@ export class BookingsService {
         cancelledAt: true,
         cancellationReason: true,
         createdAt: true,
+        sourceChanges: {
+          where: { status: BookingChangeStatus.PENDING_PAYMENT },
+          select: { id: true },
+        },
         attendee: { select: ATTENDEE_SELECT },
         event: {
           select: {
@@ -925,20 +1712,10 @@ export class BookingsService {
     userId: string,
     userRole?: string,
   ) {
-    const booking = await this.getBookingById(bookingId, userId, userRole);
+    await this.getBookingById(bookingId, userId, userRole);
     return {
-      paybill: process.env.MPESA_SHORTCODE || '',
-      accountNumber: booking.bookingReference,
-      amountKes: booking.totalAmountKes,
-      displayName: 'ShereheConnect',
-      instructions: [
-        'Dial *334# or open the M-Pesa app.',
-        'Select Lipa na M-Pesa -> Pay Bill.',
-        `Enter Paybill ${process.env.MPESA_SHORTCODE || ''}.`,
-        `Enter Account Number ${booking.bookingReference}.`,
-        `Enter the exact amount KES ${booking.totalAmountKes}.`,
-        'Enter your M-Pesa PIN and confirm.',
-      ],
+      paymentMode: 'CENTRAL' as const,
+      phonePromptRequired: true,
     };
   }
 
@@ -1093,6 +1870,7 @@ export class BookingsService {
         attendeeId: true,
         bookingReference: true,
         totalAmountKes: true,
+        amountDueKes: true,
         status: true,
         claimedReceiptCode: true,
         expiresAt: true,
@@ -1193,8 +1971,8 @@ export class BookingsService {
 
     const parsedAmount =
       parsed.amountKes !== null ? Math.round(parsed.amountKes) : null;
-    if (parsedAmount !== null && parsedAmount < booking.totalAmountKes) {
-      const reason = `AMOUNT_MISMATCH: expected ${booking.totalAmountKes}, got ${parsedAmount}`;
+    if (parsedAmount !== null && parsedAmount < booking.amountDueKes) {
+      const reason = `AMOUNT_MISMATCH: expected ${booking.amountDueKes}, got ${parsedAmount}`;
       await this.createPaymentClaim(this.prisma, {
         bookingId: booking.id,
         userId,
@@ -1213,7 +1991,7 @@ export class BookingsService {
         reason,
       });
       throw new BadRequestException(
-        `SMS amount (KES ${parsed.amountKes}) is less than booking total (KES ${booking.totalAmountKes}). Paste the correct M-Pesa message and try again.`,
+        `SMS amount (KES ${parsed.amountKes}) is less than the amount due (KES ${booking.amountDueKes}). Paste the correct M-Pesa message and try again.`,
       );
     }
 
@@ -1269,7 +2047,7 @@ export class BookingsService {
     // Slow path: 60s bounded attempt
     const now = new Date();
     const expiresAt = new Date(now.getTime() + VERIFICATION_WINDOW_MS);
-    const amountKes = parsedAmount ?? booking.totalAmountKes;
+    const amountKes = parsedAmount ?? booking.amountDueKes;
 
     let attempt: { id: string; expiresAt: Date };
     try {
@@ -1682,6 +2460,7 @@ export class BookingsService {
         id: true,
         bookingReference: true,
         totalAmountKes: true,
+        amountDueKes: true,
         status: true,
         claimedReceiptCode: true,
         event: {
@@ -1754,8 +2533,8 @@ export class BookingsService {
       );
     }
 
-    if (ledgerTx.amountKes < booking.totalAmountKes) {
-      const reason = `LEDGER_AMOUNT_MISMATCH: expected ${booking.totalAmountKes}, got ${ledgerTx.amountKes}`;
+    if (ledgerTx.amountKes < booking.amountDueKes) {
+      const reason = `LEDGER_AMOUNT_MISMATCH: expected ${booking.amountDueKes}, got ${ledgerTx.amountKes}`;
       await this.createPaymentClaim(tx, {
         bookingId: booking.id,
         userId,
@@ -1776,7 +2555,7 @@ export class BookingsService {
         reason,
       });
       throw new BadRequestException(
-        `Ledger payment (KES ${ledgerTx.amountKes}) is less than booking total (KES ${booking.totalAmountKes}).`,
+        `Ledger payment (KES ${ledgerTx.amountKes}) is less than the amount due (KES ${booking.amountDueKes}).`,
       );
     }
 
@@ -2013,6 +2792,10 @@ export class BookingsService {
             bookingReference: true,
             occupantsCount: true,
             status: true,
+            sourceChanges: {
+              where: { status: BookingChangeStatus.PENDING_PAYMENT },
+              select: { id: true },
+            },
             attendee: { select: { id: true, fullName: true, phone: true } },
             ticketTier: {
               select: {
@@ -2051,6 +2834,11 @@ export class BookingsService {
     if (ticket.booking.status !== BookingStatus.CONFIRMED) {
       throw new BadRequestException(
         `Cannot check in ticket because booking is ${ticket.booking.status}`,
+      );
+    }
+    if (ticket.booking.sourceChanges.length > 0) {
+      throw new ConflictException(
+        'This ticket is temporarily unavailable while its event change is being processed.',
       );
     }
     if (ticket.status === TicketStatus.SCANNED)
@@ -2110,8 +2898,29 @@ export class BookingsService {
   async confirmBookingPayment(
     bookingId: string,
     txClient?: Prisma.TransactionClient,
-  ) {
-    const run = async (tx: Prisma.TransactionClient) => {
+    skipBookingChange = false,
+  ): Promise<BookingConfirmationResult> {
+    const run = async (
+      tx: Prisma.TransactionClient,
+    ): Promise<BookingConfirmationResult> => {
+      if (!skipBookingChange) {
+        const change = await tx.bookingChange.findUnique({
+          where: { targetBookingId: bookingId },
+          select: { id: true, status: true },
+        });
+        if (change?.status === BookingChangeStatus.PENDING_PAYMENT) {
+          return this.completeBookingChange(change.id, tx);
+        }
+        if (
+          change &&
+          change.status !== BookingChangeStatus.COMPLETED
+        ) {
+          throw new ConflictException(
+            'This booking change is no longer active.',
+          );
+        }
+      }
+
       const booking = await tx.booking.findUnique({
         where: { id: bookingId },
         select: {
@@ -2123,7 +2932,10 @@ export class BookingsService {
           quantity: true,
           occupantsCount: true,
           totalAmountKes: true,
+          amountDueKes: true,
+          promoAppliedKes: true,
           status: true,
+          confirmedAt: true,
           eTickets: { select: { ticketIndex: true } },
         },
       });
@@ -2206,7 +3018,7 @@ export class BookingsService {
       };
     };
 
-    const result = txClient
+    const result: BookingConfirmationResult = txClient
       ? await run(txClient)
       : await this.prisma.$transaction(run);
 
@@ -2224,6 +3036,55 @@ export class BookingsService {
     });
 
     return result;
+  }
+
+  async creditLateBookingChangePayment(
+    bookingId: string,
+    amountKes: number,
+    tx: Prisma.TransactionClient,
+  ): Promise<boolean> {
+    const change = await tx.bookingChange.findUnique({
+      where: { targetBookingId: bookingId },
+      select: {
+        id: true,
+        status: true,
+        targetBooking: { select: { attendeeId: true } },
+      },
+    });
+    if (
+      !change ||
+      (change.status !== BookingChangeStatus.EXPIRED &&
+        change.status !== BookingChangeStatus.FAILED)
+    ) {
+      return false;
+    }
+    if (amountKes <= 0) {
+      throw new BadRequestException(
+        'Late event-change payment amount is invalid.',
+      );
+    }
+
+    await tx.user.update({
+      where: { id: change.targetBooking.attendeeId },
+      data: { promoBalanceKes: { increment: amountKes } },
+    });
+    await tx.promoBalanceTransaction.create({
+      data: {
+        userId: change.targetBooking.attendeeId,
+        bookingId,
+        bookingChangeId: change.id,
+        type: PromoBalanceTransactionType.TRANSFER_CREDIT,
+        amountKes,
+      },
+    });
+    await this.logPaymentEvent(tx, {
+      bookingId,
+      eventType: 'LATE_EVENT_CHANGE_PAYMENT_CREDITED',
+      source: 'STK_CALLBACK',
+      amountKes,
+      metadata: { changeId: change.id },
+    });
+    return true;
   }
 
   // ─────────────── audit trail ───────────────

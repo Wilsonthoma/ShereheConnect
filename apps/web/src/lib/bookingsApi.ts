@@ -147,16 +147,14 @@ export interface TicketStkStatusResponse {
   amountKes: number;
   mpesaReceipt: string | null;
   failureReason: string | null;
+  bookingStatus?: BookingStatus | null;
   processedAt: string | null;
   updatedAt: string;
 }
 
 export interface BookingPaymentInfo {
-  paybill: string;
-  accountNumber: string;
-  amountKes: number;
-  displayName: string;
-  instructions: string[];
+  paymentMode: 'CENTRAL';
+  phonePromptRequired: true;
 }
 
 export interface BookingAttendeeSummary {
@@ -176,6 +174,8 @@ export interface BookingRecord {
   occupantsCount?: number | null;
   unitPriceKes: number;
   totalAmountKes: number;
+  amountDueKes: number;
+  promoAppliedKes: number;
   status: BookingStatus;
   claimedReceiptCode?: string | null;
   verificationNote?: string | null;
@@ -191,6 +191,28 @@ export interface BookingRecord {
   eTickets?: BookingETicket[];
   payments?: BookingPaymentSummary[];
   attendee?: BookingAttendeeSummary;
+  sourceChanges?: Array<{ id: string }>;
+}
+
+export interface BookingChangeQuote {
+  sourceEventTitle: string;
+  destinationEventTitle: string;
+  occupantsCount: number;
+  quantity: number;
+  sourceValueKes: number;
+  targetValueKes: number;
+  promoBalanceKes: number;
+  promoAppliedKes: number;
+  amountDueKes: number;
+  promoCreditKes: number;
+}
+
+export interface BookingChangeResponse {
+  changeId: string;
+  status: 'PENDING_PAYMENT' | 'COMPLETED';
+  amountDueKes: number;
+  promoCreditKes: number;
+  booking: Partial<BookingRecord> & { id: string };
 }
 
 export interface EventBookingsSummary {
@@ -324,6 +346,30 @@ export const bookingsApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  getPromoBalance(): Promise<{ promoBalanceKes: number }> {
+    return request<{ promoBalanceKes: number }>('/bookings/promo-balance');
+  },
+
+  previewBookingChange(
+    id: string,
+    payload: { eventId: string; ticketTierId: string },
+  ): Promise<BookingChangeQuote> {
+    return request<BookingChangeQuote>(
+      `/bookings/${encodeURIComponent(id)}/change-event/preview`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+  },
+
+  changeBookingEvent(
+    id: string,
+    payload: { eventId: string; ticketTierId: string },
+  ): Promise<BookingChangeResponse> {
+    return request<BookingChangeResponse>(
+      `/bookings/${encodeURIComponent(id)}/change-event`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
   },
 
   listMyBookings(filter?: BookingFilterParams): Promise<BookingRecord[]> {

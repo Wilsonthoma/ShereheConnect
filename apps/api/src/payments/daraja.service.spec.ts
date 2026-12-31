@@ -101,4 +101,59 @@ describe('DarajaService', () => {
       timeoutSpy.mockRestore();
     }
   });
+
+  it('sends the STK callback to the authenticated path even when config has a query token', async () => {
+    config.get.mockImplementation((key: string) =>
+      key === 'MPESA_ENVIRONMENT' ? 'sandbox' : undefined,
+    );
+    config.getOrThrow.mockImplementation((key: string) => {
+      const values: Record<string, string> = {
+        MPESA_CONSUMER_KEY: 'key',
+        MPESA_CONSUMER_SECRET: 'secret',
+        MPESA_SHORTCODE: '123456',
+        MPESA_PASSKEY: 'passkey',
+        MPESA_CALLBACK_SECRET: 'test-callback-secret',
+        MPESA_CALLBACK_URL:
+          'https://example.ngrok-free.dev/payments/mpesa/callback?token=old-value',
+      };
+      return values[key];
+    });
+    const fetchMock = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ access_token: 'token', expires_in: '3599' }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ResponseCode: '0',
+            ResponseDescription: 'Accepted',
+            MerchantRequestID: 'merchant-1',
+            CheckoutRequestID: 'checkout-1',
+            CustomerMessage: 'Prompt sent',
+          }),
+          { status: 200 },
+        ),
+      );
+
+    try {
+      const service = new DarajaService(config);
+      await service.initiateStkPush({
+        phoneNumber: '254712345678',
+        amountKes: 1000,
+        accountReference: 'SHC-1001',
+        transactionDesc: 'Ticket payment',
+      });
+
+      const requestBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+      expect(requestBody.CallBackURL).toBe(
+        'https://example.ngrok-free.dev/payments/mpesa/callback/test-callback-secret',
+      );
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
 });
