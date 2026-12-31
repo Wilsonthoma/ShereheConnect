@@ -170,6 +170,11 @@ function BookingCard({
     verificationTimedOut;
 
   const tickets = getBookingTickets(booking);
+  const canChangeEvent =
+    booking.status === 'CONFIRMED' &&
+    tickets.length > 0 &&
+    tickets.every((ticket) => ticket.status === 'ISSUED') &&
+    (booking.sourceChanges?.length ?? 0) === 0;
   const isGroup = Boolean(booking.ticketTier.isGroupSubgroup);
   const occupants =
     typeof booking.occupantsCount === 'number' && booking.occupantsCount > 0
@@ -366,6 +371,15 @@ function BookingCard({
                 : t('bookings.card.viewSingleTicket', {
                     code: tickets[0].ticketCode,
                   })}
+            </Link>
+          )}
+
+          {canChangeEvent && (
+            <Link
+              href={`/bookings/${encodeURIComponent(booking.id)}/change`}
+              className="font-semibold text-[#1A8CC4] dark:text-[#29ABE2] underline"
+            >
+              {t('bookings.change.link')}
             </Link>
           )}
 
