@@ -1,14 +1,16 @@
 import { Module } from '@nestjs/common';
-import { NotificationsModule } from '../notifications/notifications.module';
-import { PaymentsModule } from '../payments/payments.module';
 import { PrismaModule } from '../prisma/prisma.module';
-import { PayoutsController } from './payouts.controller';
-import { PayoutService } from './payouts.service';
+import { PaymentsModule } from '../payments/payments.module';
+import {
+  AdminPayoutsController,
+  PayoutsController,
+} from './payouts.controller';
+import { PayoutsService } from './payouts.service';
 
 @Module({
-  imports: [PrismaModule, NotificationsModule, PaymentsModule],
-  controllers: [PayoutsController],
-  providers: [PayoutService],
-  exports: [PayoutService],
+  imports: [PrismaModule, PaymentsModule],
+  controllers: [PayoutsController, AdminPayoutsController],
+  providers: [PayoutsService],
+  exports: [PayoutsService],
 })
 export class PayoutsModule {}

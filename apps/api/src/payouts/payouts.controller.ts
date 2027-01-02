@@ -2,171 +2,141 @@ import {
   Body,
   Controller,
   Get,
-  HttpCode,
-  HttpStatus,
-  NotFoundException,
   Param,
-  Patch,
+  ParseIntPipe,
   Post,
   Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
-import { Roles } from '../auth/decorators/roles.decorator';
-import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';   // ← fixed path
-import { RolesGuard } from '../auth/guards/roles.guard';
-import { PrismaService } from '../prisma/prisma.service';
-import { MarkManualPayoutDto } from './dto/mark-manual-payout.dto';
-import { PayoutFilterDto } from './dto/payout-filter.dto';
-import { ReconcilePayoutDto } from './dto/reconcile-payout.dto';
-import { SetPayoutSettingDto } from './dto/set-payout-setting.dto';
-import { UpdatePayoutMethodDto } from './dto/update-payout-method.dto';
-import { PayoutService } from './payouts.service';           // ← fixed: PayoutService (singular)
+import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { RolesGuard } from '../auth/roles.guard';
+import { Roles } from '../auth/roles.decorator';
+import { PayoutsService, type PayoutStatus } from './payouts.service';
+import {
+  ConfirmPayoutReferenceDto,
+  CreatePayoutRequestDto,
+  PayoutReferenceDto,
+  RejectPayoutDto,
+} from './dto/payout-request.dto';
 
 interface AuthenticatedRequest {
-  user: { id: string };
+  user: {
+    sub?: string;
+    id?: string;
+    role: string;
+  };
 }
 
-@Controller()
+function extractUserId(req: AuthenticatedRequest): string {
+  return String(req.user.sub ?? req.user.id ?? '');
+}
+
+@Controller('payouts')
+@UseGuards(JwtAuthGuard, RolesGuard)
 export class PayoutsController {
-  constructor(
-    private readonly payouts: PayoutService,      // ← fixed name
-    private readonly prisma: PrismaService,
-  ) {}
+  constructor(private readonly payoutsService: PayoutsService) {}
 
-  private async organizerId(userId: string): Promise<string> {
-    const profile = await this.prisma.organizerProfile.findUnique({
-      where: { userId },
-      select: { id: true },
+  // ─────────────── Organizer endpoints ───────────────
+
+  @Get('me')
+  listMyPayouts(
+    @Req() req: AuthenticatedRequest,
+    @Query('status') status?: PayoutStatus,
+    @Query('skip', new ParseIntPipe({ optional: true })) skip?: number,
+    @Query('take', new ParseIntPipe({ optional: true })) take?: number,
+  ) {
+    return this.payoutsService.listMyPayouts(extractUserId(req), {
+      status,
+      skip,
+      take,
     });
-    if (!profile) throw new NotFoundException('Organizer profile not found.');
-    return profile.id;
   }
 
-  @UseGuards(JwtAuthGuard)
-  @Get('payouts/me')
-  async listMine(
+  @Get('me/summary')
+  getMySummary(@Req() req: AuthenticatedRequest) {
+    return this.payoutsService.getMySummary(extractUserId(req));
+  }
+
+  @Post('requests')
+  requestPayout(
     @Req() req: AuthenticatedRequest,
-    @Query() filter: PayoutFilterDto,
+    @Body() body: CreatePayoutRequestDto,
   ) {
-    return this.payouts.listForOrganizer(
-      await this.organizerId(req.user.id),
-      filter,
-    );
+    return this.payoutsService.requestPayout(extractUserId(req), body?.notes);
   }
 
-  @UseGuards(JwtAuthGuard)
-  @Get('payouts/me/summary')
-  async summary(@Req() req: AuthenticatedRequest) {
-    return this.payouts.getPendingSettlementSummary(
-      await this.organizerId(req.user.id),
-    );
-  }
-
-  @UseGuards(JwtAuthGuard)
-  @Get('payouts/:id')
-  async detail(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
-    return this.payouts.getPayoutDetail(
+  @Get(':id')
+  getPayoutDetail(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    return this.payoutsService.getPayoutDetail(
+      extractUserId(req),
+      req.user.role,
       id,
-      await this.organizerId(req.user.id),
     );
   }
 
-  @UseGuards(JwtAuthGuard)
-  @Patch('payouts/me/payment-method')
-  async updatePaymentMethod(
-    @Req() req: AuthenticatedRequest,
-    @Body() body: UpdatePayoutMethodDto,
+  // ─────────────── Admin request approval & disbursement ───────────────
+
+  @Post(':id/approve-and-send')
+  @Roles('ADMIN')
+  approveAndSend(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    return this.payoutsService.approveAndSend(id, extractUserId(req));
+  }
+
+  @Post(':id/reject')
+  @Roles('ADMIN')
+  rejectPayout(@Param('id') id: string, @Body() body: RejectPayoutDto) {
+    return this.payoutsService.rejectPayout(id, body?.reason);
+  }
+}
+
+@Controller('admin/payouts')
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Roles('ADMIN')
+export class AdminPayoutsController {
+  constructor(private readonly payoutsService: PayoutsService) {}
+
+  @Get()
+  listAllPayouts(
+    @Query('status') status?: PayoutStatus,
+    @Query('organizerId') organizerId?: string,
+    @Query('skip', new ParseIntPipe({ optional: true })) skip?: number,
+    @Query('take', new ParseIntPipe({ optional: true })) take?: number,
   ) {
-    return this.payouts.updatePayoutMethod(
-      await this.organizerId(req.user.id),
-      body.paymentMethodId,
-    );
+    return this.payoutsService.listAllPayouts({
+      status,
+      organizerId,
+      skip,
+      take,
+    });
   }
 
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  @Get('admin/payouts')
-  adminList(@Query() filter: PayoutFilterDto) {
-    return this.payouts.listAllForAdmin(filter);
+  @Post(':id/retry')
+  retryPayout(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    return this.payoutsService.retryPayout(id, extractUserId(req));
   }
 
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  @Post('admin/payouts/run')
-  runAll() {
-    return this.payouts.runMonthlyPayout();
-  }
-
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  @Post('admin/payouts/:id/retry')
-  retry(@Param('id') id: string) {
-    return this.payouts.retryPayout(id);
-  }
-
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  @Post('admin/payouts/:id/mark-manual-paid')
+  @Post(':id/mark-manual-paid')
   markManualPaid(
-    @Req() req: AuthenticatedRequest,
     @Param('id') id: string,
-    @Body() body: MarkManualPayoutDto,
+    @Body() body: PayoutReferenceDto,
   ) {
-    return this.payouts.markManualPaid(req.user.id, id, body.reference);
+    return this.payoutsService.markManualPaid(id, body?.reference);
   }
 
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  @Post('admin/payouts/:id/confirm-paid')
+  @Post(':id/confirm-paid')
   confirmPaid(
-    @Req() req: AuthenticatedRequest,
     @Param('id') id: string,
-    @Body() body: ReconcilePayoutDto,
+    @Body() body: ConfirmPayoutReferenceDto,
   ) {
-    return this.payouts.confirmPayoutPaid(req.user.id, id, body.reference);
+    return this.payoutsService.confirmPaid(id, body.reference);
   }
 
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  @Post('admin/payouts/:id/confirm-not-paid')
+  @Post(':id/confirm-not-paid')
   confirmNotPaid(
-    @Req() req: AuthenticatedRequest,
     @Param('id') id: string,
-    @Body() body: ReconcilePayoutDto,
+    @Body() body: ConfirmPayoutReferenceDto,
   ) {
-    return this.payouts.confirmPayoutNotPaid(req.user.id, id, body.reference);
-  }
-
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  @Post('admin/settings')
-  setSetting(@Body() body: SetPayoutSettingDto) {
-    return this.payouts.setSetting(body.key, body.value);
-  }
-
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  @Get('admin/settings')
-  settings() {
-    return this.payouts.listSettings();
-  }
-
-  @Post('payments/b2c/callback/:callbackSecret')
-  @HttpCode(HttpStatus.OK)
-  b2cCallback(
-    @Param('callbackSecret') callbackSecret: string,
-    @Body() payload: unknown,
-  ) {
-    return this.payouts.handleB2cCallback(payload, callbackSecret);
-  }
-
-  @Post('payments/b2c/timeout/:callbackSecret')
-  @HttpCode(HttpStatus.OK)
-  b2cTimeout(
-    @Param('callbackSecret') callbackSecret: string,
-    @Body() payload: unknown,
-  ) {
-    return this.payouts.handleB2cTimeout(payload, callbackSecret);
+    return this.payoutsService.confirmNotPaid(id, body.reference);
   }
 }

@@ -146,6 +146,7 @@ enum PayoutStatus {
   FAILED
   REVERSED
   MANUAL_REQUIRED
+  REJECTED
 }
 
 enum PaymentClaimStatus {
@@ -325,7 +326,7 @@ model PaymentMethod {
   methodType    PaymentMethodType @map("method_type")
   shortcode     String?           @db.VarChar(20)
   accountNumber String?           @map("account_number") @db.VarChar(50)
-  phoneNumber   String?           @db.VarChar(20)
+  phoneNumber   String?           @map("phone_number") @db.VarChar(20)
   displayLabel  String?           @map("display_label") @db.VarChar(100)
   c2bRegistered Boolean           @default(false) @map("c2b_registered")
   isActive      Boolean           @default(true) @map("is_active")
@@ -497,6 +498,8 @@ model Booking {
   @@index([eventId])
   @@index([status, expiresAt])
   @@index([ticketTierId])
+  @@index([payoutId])
+  @@index([settlementStatus])
   @@map("bookings")
 }
 
@@ -752,7 +755,7 @@ model Notification {
   @@map("notifications")
 }
 
-// ---------- AUDIT LOGS ----------
+// ---------- AUDIT LOGS ----------  
 
 model AuditLog {
   id         BigInt   @id @default(autoincrement())
@@ -811,7 +814,7 @@ model PaymentEvent {
 
   receiptCode String? @map("receipt_code") @db.VarChar(50)
   amountKes   Int?    @map("amount_kes")
-  reason      String? @db.Text
+  reason      String? @db.Text  
   metadata    Json    @default("{}")
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
